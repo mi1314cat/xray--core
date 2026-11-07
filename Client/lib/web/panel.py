@@ -2761,6 +2761,7 @@ async function load(){
   if (fm && ST.addr_family) fm.value = ST.addr_family;
   renderSubs();
   renderNodes();
+  renderRuntime();
   renderTop();
 }
 
