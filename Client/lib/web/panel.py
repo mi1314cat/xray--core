@@ -135,6 +135,10 @@ def build_state():
         return {"error": "状态解析失败", "services": {}, "nodes": []}
 
     state["services_extra"] = {"panel": unit_state(U_PANEL), "timer": unit_state(U_TIMER)}
+    # 面板登录凭据：只发给已登录会话，用于“配置 → 网页面板”里查看/复制。
+    # 这是用户明确要求的：忘密码时不用去 panel.env 翻文件。
+    state["panel_user"] = cfg_get(os.path.join(CONF, "panel.env"), "PANEL_USER", "admin")
+    state["panel_password"] = cfg_get(os.path.join(CONF, "panel.env"), "PANEL_PASSWORD", "")
     state["doh"] = cfg_get(os.path.join(CONF, "chromium.env"), "XBD_DOH", "")
     _dm = cfg_get(os.path.join(CONF, "dns.env"), "DNS_MODE", "off")
     state["dns_mode"] = _dm if _dm in ("off", "standard", "strict") else "off"
@@ -2200,6 +2204,9 @@ select:focus-visible,textarea:focus-visible{outline:2px solid var(--acc);
   <div class="hint" style="margin:0 0 10px">这是自研面板，不需要另外下载 Web UI。
     面板由 <code>xray-client</code> 旁边的独立服务提供；改端口去「端口设置」。</div>
   <div class="row"><span class="k">访问地址</span><span class="v mono" id="p-url">—</span></div>
+  <div class="row"><span class="k">登录用户名</span><span class="v mono" id="p-user">—</span></div>
+  <div class="row"><span class="k">登录密码</span><span class="v mono" id="p-pass">—</span>
+    <button class="sm" onclick="copyText($('p-pass').textContent, this)">复制密码</button></div>
   <div class="row"><span class="k">服务状态</span><span class="v" id="p-state">—</span></div>
   <div class="bar">
     <button onclick="panelRestart(this)">重启面板服务</button>
@@ -2584,6 +2591,9 @@ function renderRuntime(){
   }
   const p = document.getElementById('p-url');
   if (p) p.textContent = location.origin + '/';
+  const pu = $('p-user'), pp = $('p-pass');
+  if (pu) pu.textContent = ST.panel_user || '—';
+  if (pp) pp.textContent = ST.panel_password || '（未设置，运行 xbd panel passwd）';
   const ps = $('p-state');
   if (ps) ps.innerHTML = (ST.services && ST.services.panel && ST.services.panel.active)
     ? '<span class="dot ok"></span>运行中' : '<span class="dot idle"></span>未运行';
@@ -2614,12 +2624,34 @@ function renderTop(){
   if(sc && !sc.textContent) sc.textContent = (ST.nodes||[]).length;
 }
 
+let LOAD_INFLIGHT = false;
 async function load(){
+  // 5 秒轮询 + 后端偶尔 3-10 秒：没有单飞 guard 时会叠出多个请求，
+  // 旧请求被 abort 后就把页面刷成“无法连接面板后端”。
+  if (LOAD_INFLIGHT) return;
+  LOAD_INFLIGHT = true;
+  let tm = null;
   try{
-    const ctl=new AbortController(); const tm=setTimeout(()=>ctl.abort(),20000);
-    ST = await (await fetch('/api/state',{signal:ctl.signal})).json();
-    clearTimeout(tm);
-  }catch(e){ say('无法连接面板后端：'+e, 'err'); return; }
+    const ctl = new AbortController();
+    tm = setTimeout(() => ctl.abort(), 60000);
+    const r = await fetch('/api/state', {signal: ctl.signal, cache: 'no-store'});
+    if (r.status === 401) { location.href = '/login'; return; }
+    ST = await r.json();
+  }catch(e){
+    if (e && (e.name === 'AbortError' || /aborted/i.test(String(e.message || '')))) {
+      // 浏览器/代理主动中断不是“后端没起来”；下一次轮询会重试。
+      // 尤其不能在登录跳转、页面切后台时把错误红条留在屏幕上。
+      say('面板后端响应较慢，正在重试…', '');
+      setTimeout(load, 1500);
+      return;
+    }
+    say('无法连接面板后端：' + (e.message || e) + '（正在重试）', 'err');
+    setTimeout(load, 3000);
+    return;
+  }finally{
+    if (tm) clearTimeout(tm);
+    LOAD_INFLIGHT = false;
+  }
   if (ST.error){ say('状态异常：'+ST.error,'err'); return; }
 
   $('stamp').textContent = '更新于 ' + ST.time;
