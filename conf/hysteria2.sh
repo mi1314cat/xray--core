@@ -489,6 +489,10 @@ generate_cert() {
     CERT_FILE="$CERT_DIR/cert-$domain.crt"
     KEY_FILE="$CERT_DIR/key-$domain.key"
 
+    # ★ CERT_DOMAIN 必须在这里落定: 分享链接/客户端产物/服务端 TLS 都读它,
+    #   而上面只赋了局部变量 domain。漏掉这一步的后果是自签节点链接里
+    #   `sni=` 为空 —— 客户端要么握手失败, 要么拿到一个和证书不匹配的 SNI。
+    CERT_DOMAIN="$domain"
     if [[ -f "$CERT_FILE" && -f "$KEY_FILE" ]]; then
         print_ok "已有自签证书: $domain"
         CERT_TRUSTED=false
