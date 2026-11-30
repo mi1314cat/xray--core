@@ -305,9 +305,16 @@ def xhttp_download_settings(node):
         if sni:
             dl["servername"] = sni
         if node.get("dl_pinned_cert_sha256"):
-            # Xray 那边只能钉 pin; mihomo 这边可以用 skip-cert-verify,
-            # 但钉证书更安全, 所以优先用 pin。
-            dl["certificate"] = node["dl_pinned_cert_sha256"]
+            # 与上行同一个口径: mihomo 的 `fingerprint` = 证书 DER 的 hex
+            # sha256; `certificate` 是 mTLS 客户端证书。XHTTPDownloadSettings
+            # 里确实有 certificate 字段, 但它同样不是 pin。
+            _dp = str(node["dl_pinned_cert_sha256"]).strip()
+            _dp = _dp.replace(":", "").replace(" ", "").lower()
+            if len(_dp) == 64 and all(c in "0123456789abcdef" for c in _dp):
+                dl["fingerprint"] = _dp
+            else:
+                print(f"[警告] 下行证书 pin 不是 hex sha256, 已忽略: {_dp[:24]}…",
+                      file=sys.stderr)
     else:
         dl["tls"] = False
 
@@ -584,7 +591,21 @@ def proxy(node):
             # 普通 TLS 节点也带 uTLS 指纹 —— 换指纹就是要它真的作用到握手。
             out["client-fingerprint"] = str(node["fingerprint"])
         if node.get("pinned_cert_sha256"):
-            out["certificate"] = node["pinned_cert_sha256"]
+            # ★ mihomo 的证书钉扎字段叫 `fingerprint`, 值是**证书 DER 的
+            #   hex sha256** (component/ca/fingerprint.go:NewFingerprintVerifier:
+            #   hex 解码后必须 32 字节)。而 `certificate` 是 **mTLS 客户端证书
+            #   (PEM)** —— 把 pin 写进 certificate 等于让 mihomo 拿一串 hex 去
+            #   当客户端证书解析, 钉扎完全没生效 (客户端证书也不会被发出)。
+            #   以前这里写的正是 certificate, 于是"自签节点的 mihomo 产物"
+            #   一直靠正常校验去验自签证书 —— 必然失败, 而产物看着正常。
+            _pin = str(node["pinned_cert_sha256"]).strip()
+            # 归一: 去掉冒号/空白, 转小写 (openssl -hex 输出两种形态都见过)
+            _pin = _pin.replace(":", "").replace(" ", "").lower()
+            if len(_pin) == 64 and all(c in "0123456789abcdef" for c in _pin):
+                out["fingerprint"] = _pin
+            else:
+                print(f"[警告] 证书 pin 不是 hex sha256, 已忽略: {_pin[:24]}…",
+                      file=sys.stderr)
         elif node.get("allow_insecure"):
             # 只在没有 pin 可用时才退到跳过校验, 并且必须如实记下来。
             out["skip-cert-verify"] = True

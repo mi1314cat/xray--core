@@ -58,6 +58,80 @@ _mk_source() {
 }
 _MK_TMP=()
 
+# ============================================================ REALITY 伪装域名
+#
+# ★ 为什么这一条必须有 (审计 X-01, CRITICAL):
+#   预置向导以前**只在 sec==tls 时**问域名/证书, REALITY 档什么都不问,
+#   于是 node_build 写出 `"target": ""` —— 那不是"回退到 :443", 是内核硬错误:
+#       please fill in a valid value for "target"
+#   而片段属于**共享 confdir** (`xrayls -confdir conf/`): 一个坏片段会让内核
+#   一个 inbound 都起不来, 整机节点全灭。
+#
+# ★ 伪装域名**不自造域名池**: 项目本来就有专职维护脚本 domains.sh
+#   (https://github.com/mi1314cat/One-click-script/raw/refs/heads/main/domains.sh),
+#   它现场探测 TLS1.3+h2 候选、把优选结果持久化成 dest_server。菜单 7 的
+#   Reality.sh 一直是这么做的 (prepare_env → domains.sh)。这里复用同一套:
+#     1. 显式给: MK_REALITY_DEST / MK_REALITY_SNI / X_BATCH_REALITY_SNI
+#     2. 读取 domains.sh 已经持久化的 dest_server (install_info.env / catmi.env)
+#     3. 现跑 domains.sh (离线时跳过, 不阻断)
+#     4. 仍为空 → 交互问一次; 非交互**直接报错**, 绝不落空 target
+_mk_env_dest() {
+    local f d=""
+    for f in "$XRAY_BASE/install_info.env" /root/catmi/catmi.env; do
+        [[ -r "$f" ]] || continue
+        d=$(sed -n 's/^dest_server=["'"'"']*\?\([^"'"'"']*\)["'"'"']*.*/\1/p' "$f" | tail -1)
+        d="${d%%:*}"
+        if [[ -n "$d" ]]; then printf '%s' "$d"; return 0; fi
+    done
+    return 1
+}
+
+_mk_reality_dest() {
+    local d="${MK_REALITY_DEST:-${MK_REALITY_SNI:-${X_BATCH_REALITY_SNI:-}}}"
+    d="${d#https://}"; d="${d#http://}"; d="${d%%:*}"
+    [[ -z "$d" ]] && d=$(_mk_env_dest 2>/dev/null || true)
+
+    if [[ -z "$d" && "${X_DOMAINS_SH_SKIP:-0}" != "1" ]]; then
+        _y "  正在检测/更新 REALITY 伪装域名 (domains.sh —— 与菜单 7 的 Reality.sh 同一套)..."
+        local _url _tmp
+        _url="${X_DOMAINS_SH_URL:-https://github.com/mi1314cat/One-click-script/raw/refs/heads/main/domains.sh}"
+        _tmp=$(mktemp -t domains.XXXXXX) || _tmp=""
+        if [[ -n "$_tmp" ]] && curl -fsSL --max-time 60 "$_url" -o "$_tmp" 2>/dev/null; then
+            timeout 180 bash "$_tmp" >/dev/null 2>&1 \
+                || _y "  domains.sh 没跑通, 继续用本地已有的 dest_server"
+        else
+            _y "  domains.sh 取不到 (离线/网络受限), 继续用本地已有的 dest_server"
+        fi
+        [[ -n "$_tmp" ]] && rm -f "$_tmp"
+        d=$(_mk_env_dest 2>/dev/null || true)
+    fi
+
+    if [[ -z "$d" ]]; then
+        if [[ "${X_BATCH:-0}" == "1" || ! -t 0 ]]; then
+            _e "  REALITY 需要伪装域名 (dest/sni), 但 domains.sh 与 install_info.env 都没给出。"
+            _o "    非交互模式不会替你编一个 —— 空 target 会让整机节点起不来。"
+            _o "    给法: MK_REALITY_DEST=www.cloudflare.com 再跑一次。"
+            return 1
+        fi
+        _y "  REALITY 需要一个伪装域名 (回源/SNI 目标, 必须是真的在跑的 TLS 站点):"
+        _o "    客户端握手时借它的证书, 主动探测的人看到的是它, 而不是你的服务器。"
+        _o "    实测建议: www.cloudflare.com (握手稳定); golang.org / microsoft.com 已实测不可用。"
+        read -rp "  伪装域名: " d || d=""
+        d="${d// /}"
+        d="${d#https://}"; d="${d#http://}"; d="${d%%:*}"
+    fi
+
+    if [[ -z "$d" ]]; then
+        _e "  没有伪装域名, 已中止 (没有创建任何文件)"
+        return 1
+    fi
+    if ! [[ "$d" =~ ^[A-Za-z0-9.-]+$ ]]; then
+        _e "  伪装域名不合法: $d (只要主机名, 不要端口/路径)"
+        return 1
+    fi
+    printf '%s' "$d"
+}
+
 # ================================================================ 证书方案
 #
 # 照 sing-box-core 的 sb_ask_cert 的形状设计 (学交互与流程, 不抄配置):
@@ -375,7 +449,17 @@ mk_ask_credential() {
         socks|http)
             _y "    注意: 无认证的本地代理暴露到公网等于开放代理"
             read -rp "  认证用户名 (回车=不认证): " v1
-            printf '%s' "$v1" ;;
+            if [[ -z "${v1// /}" ]]; then
+                printf '%s' ""
+            else
+                # ★ 用户名和密码都要收: 内核的认证表是 accounts[{user,pass}],
+                #   只收用户名等于建出一个"认证表为空"的节点 —— 谁连都失败,
+                #   而 -test 完全放行 (audit X-05)。"user|pass" 的传法与
+                #   shadowsocks 的 "method|pass" 同一种形状。
+                local v2=""
+                read -rp "  认证密码: " v2
+                printf '%s|%s' "${v1// /}" "$v2"
+            fi ;;
     esac
 }
 
@@ -638,10 +722,15 @@ mk_run() {
     #   不像的 (浏览器、扫描器) 转去你的网站。所以那个网站**必须真的在跑**,
     #   否则探测者会拿到一个 502 的"网站", 比不开还显眼。
     local fallback_port=""
+    [[ "$sec" == "tls" && -n "$mk_dec" ]] && \
+        _o "    (已启用 ML-KEM 会话加密 —— 内核不允许它与回落同时存在, 本次跳过回落选项)"
     # Nginx 档位下 TLS 由 nginx 终结，Xray 入站是明文 127.0.0.1；
     # 此时问 Xray fallback 毫无意义（没有 TLS 可回落），抗探测由 nginx
     # 站点自己承担。只有 CDN 直连、Xray 自己终结 TLS 时才问。
-    if [[ "$sec" == "tls" && "$tier" != "nginx" \
+    # ★ 会话加密 (ML-KEM) 命中时**不问**: 内核里
+    #     VLESS settings: "fallbacks" can not be used together with "decryption"
+    #   是硬互斥, 让用户选一个注定被丢掉/打挂整机 confdir 的开关没有意义。
+    if [[ "$sec" == "tls" && "$tier" != "nginx" && -z "$mk_dec" \
           && ( "$proto" == "vless" || "$proto" == "trojan" ) ]]; then
         echo >&2
         _y "  回落 (fallbacks) —— 不像本协议的流量转到哪?"
@@ -678,6 +767,18 @@ mk_run() {
         esac
     fi
 
+    # ---- REALITY 的伪装目标 (dest/sni) ----
+    #
+    # ★ 与密钥同等重要, 而且必须在拼 opts **之前**取好 (下面 python 会读
+    #   MK_DEST)。空 target 是内核硬错误, 还会拖垮整份 confdir —— 见
+    #   _mk_reality_dest 顶部的说明 (审计 X-01)。
+    MK_DEST=""
+    if [[ "$sec" == "reality" ]]; then
+        MK_DEST=$(_mk_reality_dest) || return 1
+        _g "  伪装域名 (target/SNI): $MK_DEST"
+        _o "    REALITY 会把非本协议的握手转发到 $MK_DEST:443, 借它的证书伪装。"
+    fi
+
     # python 侧拼 opts, 避免在 bash 里拼 JSON (引号地狱)
     local opts_json
     [[ ",$enh," == *",ech,"* ]] && mk_ech="1"   # 预置自带 (如预置⑤) 也算
@@ -690,6 +791,7 @@ mk_run() {
                 MK_DECRYPTION="$mk_dec" MK_CLIENT_ENC="$mk_cli_enc" \
                 MK_MLDSA_SEED="$mldsa_seed" MK_MLDSA_VERIFY="$mldsa_verify" \
                 MK_XHTTP_MODE="$xhttp_mode" MK_ECH="$mk_ech" \
+                MK_DEST="${MK_DEST:-}" \
                 python3 - <<'PY'
 import json, os
 proto = os.environ["MK_PROTOCOL"]; cred = os.environ.get("MK_CRED", "")
@@ -755,7 +857,22 @@ elif proto == "shadowsocks":
     m, _, pw = cred.partition("|")
     opts["method"] = m; opts["password"] = pw
 elif proto in ("socks", "http"):
-    if cred: opts["auth"] = "password"
+    # ★ 只传"要认证"这一位是不够的: 内核的认证表来自
+    #   settings.accounts[{user,pass}] (socks.go:30-59 / http.go:25-47),
+    #   只写 auth:"password" 会得到一张**空**认证表 —— 谁认证都失败, 而
+    #   `-test` 完全放行 (没账号不是配置错误)。见审计 X-05。
+    if cred:
+        opts["auth"] = "password"
+        _u, _sep, _p = cred.partition("|")
+        opts["username"] = _u
+        opts["password"] = _p
+# REALITY 的伪装目标 (dest/sni)。由 mknode 用 domains.sh 取好传进来 ——
+# 这里只负责落进规格, 空值会让内核拒绝整份 confdir (见 _mk_reality_dest)。
+_dst = os.environ.get("MK_DEST", "").strip()
+if _dst:
+    opts["dest"] = _dst if ":" in _dst else _dst + ":443"
+    if not opts.get("sni"):
+        opts["sni"] = _dst
 print(json.dumps(opts, ensure_ascii=False))
 PY
     ) || { _e "  组装规格失败"; return 1; }

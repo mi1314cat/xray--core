@@ -609,9 +609,10 @@ _bt_detect_domain() {
 # 当前配置里是否已经有某种形态？用于给"全协议"扩展项做幂等，
 # 避免每跑一次就多出一组 xHTTP/CDN 节点。
 _bt_has_form() { # <proto> <transport> <security>
-    python3 - "$CONF_DIR" "$1" "$2" "$3" <<'PY' 2>/dev/null
+    python3 - "$CONF_DIR" "$1" "$2" "$3" "${SHARE_DIR:-}" <<'PY' 2>/dev/null
 import glob, json, os, sys
 conf, proto, tr, sec = sys.argv[1:5]
+share = sys.argv[5] if len(sys.argv) > 5 else ""
 for f in glob.glob(os.path.join(conf, "*.json")):
     try:
         j = json.load(open(f, encoding="utf-8"))
@@ -631,10 +632,24 @@ for f in glob.glob(os.path.join(conf, "*.json")):
                 continue
         elif got != sec:
             continue
-        # 分离节点有 downloadSettings；全协议扩展项要的是"普通"那条
+        # 分离节点 vs "普通"那条。
+        # ★ 分离标记有两个来源: 老片段里的 downloadSettings, 以及新片段的
+        #   分享元数据 dl_address —— 新生成路径**不再把 downloadSettings 写进
+        #   服务端片段** (内核不读它却会校验它, 见 deploy.plan 里的说明)。
+        #   只看片段会把新的分离节点误判成"普通那条", 于是全协议扩展项
+        #   不再补普通节点。
         xs = ss.get("xhttpSettings") or {}
         if xs.get("downloadSettings"):
             continue
+        _tag = str(ib.get("tag") or os.path.basename(f)[:-5])
+        _mp = os.path.join(share, _tag + ".json") if share else ""
+        if _mp and os.path.isfile(_mp):
+            try:
+                _m = json.load(open(_mp, encoding="utf-8"))
+            except Exception:
+                _m = {}
+            if _m.get("dl_address"):
+                continue
         raise SystemExit(0)
 raise SystemExit(1)
 PY

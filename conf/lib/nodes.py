@@ -758,6 +758,10 @@ _XMUX_DEFAULTS = {
     "hMaxReusableSecs": "1800-3000",
 }
 
+# Xray 服务端 xhttpSettings.xPaddingBytes 的默认值 (transport_method.go 的
+# Int32Range 默认 100-1000)。链接里发同一个值, 让客户端与服务端对齐。
+_XPADDING_BYTES = "100-1000"
+
 
 def xhttp_extra(n, meta=None):
     """xhttp 的官方 `extra` (分享链接里那第四项)。没有内容时返回空 dict。
@@ -778,6 +782,12 @@ def xhttp_extra(n, meta=None):
     extra = {}
     if n.get("network") == "xhttp":
         extra["xmux"] = dict(_XMUX_DEFAULTS)
+        # ★ x-padding-bytes 必须**显式**发 (审计 XHTTP-11 / 13): 它是官方
+        #   extra 里的字符串范围字段 (int32range 序列化成 "100-1000"), 不同
+        #   客户端对"没写"的处理并不一致 —— 官方 Xray 的默认值是
+        #   100-1000, 而按本仓库的口径, 链接里必须把它写死成同一个值,
+        #   否则服务端与客户端的填充长度可能对不上 (填充长度是可探测特征)。
+        extra["xPaddingBytes"] = _XPADDING_BYTES
     # ---- 上下行分离: 官方 shape 是"一套完整的 streamSettings + address/port" ----
     dl_addr = (n.get("dl_address") or meta.get("dl_address") or "").strip()
     if n.get("network") == "xhttp" and dl_addr:
@@ -822,6 +832,14 @@ def xhttp_extra(n, meta=None):
             "mode": n.get("dl_mode") or meta.get("dl_mode")
                     or n.get("mode") or "auto",
         }
+        # ★ 下行的 xmux 也要发 (审计 XHTTP-16): 内核给下行**单独**建一套
+        #   xmux 管理器 (dialer.go:394 又调一次 getHTTPClient), 不写就是内核
+        #   默认值; 而 mihomo 的 reuse-settings **没有**默认值 —— 不写等于
+        #   "每个请求开一条新连接"。mihomo 的 URI 转换器只认
+        #   downloadSettings.xhttpSettings.extra.xmux (common/convert/v.go:365-370),
+        #   所以 xmux 要塞在 xhttpSettings.extra 里; Xray 侧 Build() 会把
+        #   extra 解出来后强制覆盖 host/path/mode, 其余字段 (含 xmux) 保留。
+        dl["xhttpSettings"]["extra"] = {"xmux": dict(_XMUX_DEFAULTS)}
         extra["downloadSettings"] = dl
     return extra
 
@@ -949,6 +967,25 @@ def build_share_link(n, meta=None, notes=None):
         #   这四条路径型传输与 security 无关, 所以必须挪到分支外面。
         if n.get("path"):
             q["path"] = n["path"]
+        # ★ xhttp 的 host 必须与 security 无关 (审计 XHTTP-13)。
+        #   以前只写在 `elif _sec == "tls"` 里, 于是 **REALITY 的 xhttp 节点**
+        #   链接里没有 host —— 服务端 xhttpSettings.host 非空时 Host 校验直接
+        #   404, 而链接看起来完全正常。ws 的 Host 同理 (服务端 wsSettings 里
+        #   写的就是 headers.Host)。
+        #   alpn 只给 TLS: 那是 tlsSettings 的字段, REALITY 节点由 uTLS
+        #   指纹决定 ClientHello, 平白塞一个 alpn 反而可能把 REALITY 握手
+        #   限制在一个目标站未必支持的值上 (原行为就是 reality 不带 alpn)。
+        if n.get("network") == "xhttp":
+            if _sec == "tls":
+                q["alpn"] = n.get("alpn") or meta.get("alpn") or "h2"
+            _h = (meta.get("host_header") or meta.get("host")
+                  or link_sni(n, meta) or "")
+            if _h and not is_ip_literal(_h):
+                q["host"] = _h
+        elif n.get("network") == "ws" and _sec != "tls":
+            _hw = (meta.get("host_header") or meta.get("host") or "")
+            if _hw and not is_ip_literal(_hw):
+                q["host"] = _hw
         # ---- xhttp 的 mode ----
         # ★ 以前链接里根本不带 mode, 客户端一律退回 auto。而 auto 在 REALITY 下
         #   解析成 stream-one (上下行**合流**) —— 分享出去再导入, 节点看起来
@@ -1121,8 +1158,11 @@ PRODUCT_GLOB = "*share-*.txt"
 
 # 双方**任一**声明了就必须相等的字段。
 #   缺失也是不一致: "产物有 sni、载荷没有"正是上面那个事故的形态。
+# ★ mode 必须在这里 (审计 E-XHTTP-13): 服务端片段不写 mode 之后, 它是
+#   纯链接层字段 —— 而 auto 在 REALITY 下会退化成 stream-one (合流)。
+#   不比对 mode, "载荷有 stream-up、产物没有"这种静默降级就永远查不出来。
 CRITICAL_FIELDS = ("security", "type", "sni", "ech", "alpn", "path",
-                   "pbk", "sid", "fp")
+                   "mode", "pbk", "sid", "fp")
 # 只在两边都声明时比对 (值本身是提示性的, 缺一个不算故障)。
 SOFT_FIELDS = ("spx", "host", "insecure", "mport", "flow", "encryption")
 # 带宽在两家内核里是两个名字 (up/upmbps), 同一件事。

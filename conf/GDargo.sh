@@ -68,7 +68,15 @@ echo "[Info] ML-KEM 服务端 decryption: $SERVER_DEC"
 echo "[Info] ML-KEM 客户端 encryption: $CLIENT_ENC"
 
 # -----------------------------
-# 写入 Xray 配置（Vision + ML-KEM）
+# 写入 Xray 配置（WS + ML-KEM）
+#
+# ★ 这里原来给 clients[].flow 写了 xtls-rprx-vision —— 而本入站是 **ws 且
+#   没有 security**（TLS 在 cloudflared 那一侧终结）。内核在 VLESS 解包阶段
+#   就拒绝:
+#       XTLS only supports TLS and REALITY directly for now.
+#   而 `xray -test` **放行**（它只校验 flow 名字合不合法），表现是"配好了、
+#   校验通过、就是连不上"。Vision 只在裸 TCP 直接承载 TLS/REALITY 时成立；
+#   同一仓库的 node_build._check_combo 与 mknode.sh 都只在 raw/tcp 上加 flow。
 # -----------------------------
 cat > "$XRAY_CONF" <<EOF
 {
@@ -81,8 +89,7 @@ cat > "$XRAY_CONF" <<EOF
       "settings": {
         "clients": [
           {
-            "id": "${UUID9970}",
-            "flow": "xtls-rprx-vision"
+            "id": "${UUID9970}"
           }
         ],
         "decryption": "${SERVER_DEC}"
@@ -121,8 +128,12 @@ update_env "$CATMIENV_FILE" mode xray
 
 # -----------------------------
 # 生成分享链接（带 ML-KEM PQ）
+#
+# ★ 不带 flow=: 服务端入站是 ws(明文)，flow 会让客户端同样在 VLESS 阶段
+#   被拒（XTLS only supports TLS and REALITY directly）。链接的 TLS 是
+#   Argo/cloudflared 那一侧的，不是 xray 的。
 # -----------------------------
-SHARE="vless://${UUID9970}@${uargo_domain}:443?flow=xtls-rprx-vision&security=tls&sni=${uargo_domain}&type=ws&host=${uargo_domain}&path=${WS_PATH9970}&encryption=${CLIENT_ENC}#vless-ws-argo-mlkem"
+SHARE="vless://${UUID9970}@${uargo_domain}:443?security=tls&sni=${uargo_domain}&type=ws&host=${uargo_domain}&path=${WS_PATH9970}&encryption=${CLIENT_ENC}#vless-ws-argo-mlkem"
 
 echo "$SHARE" > "$OUT_DIR/GDargo.txt"
 
