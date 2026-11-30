@@ -842,8 +842,14 @@ EOF
         # 只写一种就是实测过的坑: 旧链接里的 upmbps=50 被 mihomo 整条丢掉。
         link="hysteria2://$uuid@$server_ip:$hysteria_port?${mport}sni=$domain&insecure=0&alpn=h3&up=$hy2_up&down=$hy2_down&upmbps=$hy2_up&downmbps=$hy2_down#hysteria-$index"
     else
-        # 自签 → 用 pin (hex, URI规范)，不再使用 insecure= 参数（兼容新Xray内核）
-        link="hysteria2://$uuid@$server_ip:$hysteria_port?${mport}sni=$domain&alpn=h3&pin=$cert_hex_pin&up=$hy2_up&down=$hy2_down&upmbps=$hy2_up&downmbps=$hy2_down#hysteria-$index"
+        # 自签 → 钉证书 SHA256 (hex DER)。不再用 insecure= (Xray 26.x 已移除)。
+        #
+        # ★ 参数名是 `pinSHA256`, 不是 `pin`: mihomo 的 URI 转换器
+        #   (common/convert) 只读 pinSHA256, 写 `pin` 会被**静默丢弃** ——
+        #   客户端拿不到 pin 就按正常校验去验自签证书, 必然失败, 而链接看着
+        #   完全正常。`pin=` 同时保留: 本项目自己的导入器
+        #   (conf/outbound.sh:parse_hysteria2) 读的是它, 少了就把 pin 丢了。
+        link="hysteria2://$uuid@$server_ip:$hysteria_port?${mport}sni=$domain&alpn=h3&pinSHA256=$cert_hex_pin&pin=$cert_hex_pin&up=$hy2_up&down=$hy2_down&upmbps=$hy2_up&downmbps=$hy2_down#hysteria-$index"
     fi
 
     # ---- Xray 客户端 JSON 片段 (pinnedPeerCertSha256 用 hex, v26.3.27 实测) ----

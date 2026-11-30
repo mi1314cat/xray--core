@@ -4441,12 +4441,16 @@ else
     bad "mihomo 产物缺 reuse-settings → 连接复用完全没开"
 fi
 
-# ③f nginx 档的 path 不能默认落在 "/"。
+# ③f xhttp 的 path 不能默认落在 "/"（nginx 档与 CDN 档都一样）。
 #     ★ 这是"按用户的操作路径走一遍"抓到的**端到端死活不通**的根因:
 #       mknode 从不问 path → nginx_apply 拿到 "/" → 往真站点里插 `location /`
 #       → 站点已经有首页 location / → 正确地拒绝 (duplicate location)
 #       → 没人转发 → 客户端连过去看到的是网站首页。
 #       全链路每一环单独看都"正常", 面板只多一行警告。
+#     ★ CDN 档现在也一样自动分配: 空 path 会被内核归一成 "/", hub 的路径
+#       校验变成"任何路径都收", 且会话 id 取 Path[1:].split("/")[0] ——
+#       客户端路径不同就会撞同一个会话 id (审计 X-11 / XHTTP-14)。
+#       非 xhttp 的传输 (ws 等) 在 CDN 档仍保持原样 (path 为空)。
 _PATHGATE=$(XRAY_ROOT="$ROOT" python3 - <<'PYX'
 import sys, os
 sys.path.insert(0, os.path.join(os.environ["XRAY_ROOT"], "conf", "lib"))
@@ -4456,18 +4460,23 @@ base = {"port": 31501, "uuid": "u", "domain": "a.com", "sni": "a.com",
 a = D.plan("vless", "xhttp", "tls", dict(base), "nginx")
 b = D.plan("vless", "xhttp", "tls", dict(base, path="/keep"), "nginx")
 c = D.plan("vless", "xhttp", "tls", dict(base), "cdn")
+# 非 xhttp: CDN 档不分配 path (不能顺手改掉 ws 的既有行为)
+w = D.plan("vless", "ws", "tls", dict(base), "cdn")
 pa = a["fragment"]["inbounds"][0]["streamSettings"]["xhttpSettings"].get("path", "/")
 pb = b["fragment"]["inbounds"][0]["streamSettings"]["xhttpSettings"].get("path", "/")
 pc = c["fragment"]["inbounds"][0]["streamSettings"]["xhttpSettings"].get("path", "/")
+pw = (w["fragment"]["inbounds"][0]["streamSettings"].get("wsSettings") or {}).get("path", "")
 # 片段与 nginx 段必须是**同一个** path —— 不一致 = 客户端走一条、nginx 转发另一条
 same = "same" if a["nginx"]["path"] == pa else "MISMATCH"
 uniq = "uniq" if (pa not in ("/", "") and len(pa) > 8) else "short"
-print("auto=%s,keep=%s,cdn=%s,nginx-consist=%s,rand=%s"
-      % ("ok" if pa.startswith("/") and pa != "/" else "BAD", pb, pc, same, uniq))
+print("auto=%s,keep=%s,cdn=%s,ws-cdn=%s,nginx-consist=%s,rand=%s"
+      % ("ok" if pa.startswith("/") and pa != "/" else "BAD", pb,
+         "ok" if pc not in ("/", "") else "BAD",
+         "untouched" if not pw else "CHANGED", same, uniq))
 PYX
 )
-assert_eq "$_PATHGATE" "auto=ok,keep=/keep,cdn=/,nginx-consist=same,rand=uniq" \
-    "nginx 档自动分配唯一 path; 显式 path 尊重; CDN 档不变; 片段与 nginx 段一致"
+assert_eq "$_PATHGATE" "auto=ok,keep=/keep,cdn=ok,ws-cdn=untouched,nginx-consist=same,rand=uniq" \
+    "xhttp 自动分配唯一 path (nginx 与 CDN 档), 显式 path 尊重, ws 的 CDN 行为不动, 片段与 nginx 段一致"
 
 # ③g nginx 反代失败时, 理由必须是**完整的一段**, 不能只截最后一行。
 #     实测缺陷: 取 detail[-1] → 屏幕上出现 "nginx 反代没配上 (       办法二: ...)"

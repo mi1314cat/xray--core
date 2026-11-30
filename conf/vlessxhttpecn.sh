@@ -568,13 +568,33 @@ render_nginx_conf() {
     NGINX_FILE="$OUT_DIR/${PROTO}_nginx-$idx.conf"
     if [[ "$VLESS_TRANSPORT" = "xhttp" ]]; then
         path="$XHTTP_PATH"
+        # ★ XHTTP 过 nginx 必须 grpc_pass —— 不能用 proxy_pass。
+        #
+        #   这一条不是偏好, 是本仓库自己量出来的 (conf/lib/nginx_apply.py:
+        #   633-651, 707-717):
+        #       proxy_pass → packet-up 204 / stream-up 000 / stream-one 000
+        #       grpc_pass  → packet-up 204 / stream-up 204 / stream-one 204
+        #   原因: nginx 会把上行那条长连接 POST 缓冲住, 而 XHTTP 的流式上行
+        #   靠它穿透。以前这里打印的是 proxy_pass + proxy_http_version 1.1,
+        #   照着粘的人只有 packet-up 能用, 另外两种模式"看着配好了、就是 000"。
+        #   回源是 TLS (本入站自己带证书) → grpcs:// + SNI。
         cat > "$NGINX_FILE" <<EOF
 # ${PROTO}-$idx (XHTTP, 端口 $VLESS_PORT)
 # 放入 nginx conf.d 站点 server{} 块内即可 (回源走 TLS)
+#
+# ★ 必须 grpc_pass, 不要 proxy_pass: XHTTP 的流式上行 (stream-up /
+#   stream-one) 会被 nginx 的请求缓冲吃掉, 实测 proxy_pass 下这两种
+#   模式全是 000。本仓库 conf/lib/nginx_apply.py 用同一份写法。
 location $path {
-    proxy_ssl_server_name on;
-    proxy_pass https://127.0.0.1:$VLESS_PORT;
-    proxy_http_version 1.1;
+    grpc_pass grpcs://127.0.0.1:$VLESS_PORT;  # grpcs:// -> 回源 TLS (本入站自带证书)
+    grpc_ssl_server_name on;                  # 回源时 TLS SNI
+    grpc_ssl_name \$host;
+    grpc_set_header Host \$host;
+    grpc_set_header X-Real-IP \$remote_addr;
+    grpc_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+    grpc_set_header X-Forwarded-Proto \$scheme;
+    grpc_read_timeout 300s;
+    grpc_send_timeout 300s;
 }
 EOF
     else
@@ -1039,6 +1059,36 @@ render_client() {
         mux_comment="# 本节点未声明 mux：Xray 出站默认不开 mux.cool；确有需要再自行开启。"
     fi
 
+    # ---- 客户端证书校验策略 (mihomo YAML / xray JSON 共用同一份判断) ----
+    #
+    # ★ 这里原来是一句无条件的 `skip-cert-verify: true` (审计 HIGH): 哪怕
+    #   证书是 Let's Encrypt 签的、TLS 由 Cloudflare 边缘终结的, 也把校验
+    #   关掉 —— 等于主动放弃中间人防护, 而正常校验本来就能过。
+    #   正确判据与 xray 客户端那份**完全一样**, 就是 conf/lib/cert.sh 的
+    #   x_cert_client_pin: 只有"TLS 终止于本节点 且 证书不是公网 CA 签的"
+    #   才需要钉扎; 其余一律正常校验。
+    #
+    #   mihomo 侧钉扎的字段是 `fingerprint`(证书 DER 的 hex sha256,
+    #   component/ca/fingerprint.go), 不是 `certificate`(那是 mTLS 客户端证书)。
+    #   只有"自签但算不出 pin"才退到 skip-cert-verify, 并且必须说出来。
+    local CLIENT_PIN_FIELD=""
+    local _pin_here=0
+    [[ "${ACCESS_MODE:-}" != "nginx" && "${ECH_MODE:-}" != "cdn" ]] && _pin_here=1
+    local _pin_hex
+    _pin_hex=$(x_cert_client_pin "$CERT_FILE" "$_pin_here" "${XRAY_PIN_CERT:-0}")
+    local mihomo_tls_block=""
+    if [[ -n "$_pin_hex" ]]; then
+        CLIENT_PIN_FIELD=",
+          \"pinnedPeerCertSha256\": \"$_pin_hex\""
+        mihomo_tls_block="    fingerprint: $_pin_hex"
+        print_info "客户端 pin 证书 SHA256: ${_pin_hex:0:16}..."
+    elif [[ "$_pin_here" == "1" && -n "$CERT_FILE" ]] && ! x_cert_trusted "$CERT_FILE"; then
+        mihomo_tls_block="    skip-cert-verify: true"
+        print_warn "自签证书但算不出 pin —— mihomo 侧退到 skip-cert-verify: true (不推荐)"
+    elif [[ -n "$CERT_FILE" ]]; then
+        print_info "客户端不写 pin: 证书由公网 CA 签发, 或 TLS 不由本节点终结 (正常校验即可)"
+    fi
+
     cat > "$OUT_FILE" <<EOF
 # $PROTO_NAME #$num2 ($VLESS_TRANSPORT, $ECH_MODE)
 $mux_comment
@@ -1053,7 +1103,7 @@ proxies:
     udp: true
     tls: true
     sni: $CLIENT_SNI
-    skip-cert-verify: true
+$mihomo_tls_block
 $network_block
 EOF
 
@@ -1088,43 +1138,9 @@ EOF
     # Bug: xrayls 26.3.27 要求 VLESS users 必含 encryption 字段 (无 ML-KEM 时须为 none, 否则拒启)
     local xray_enc_conf=", \"encryption\": \"${CLIENT_ENC:-none}\""
 
-    # 自签证书必须 pin, 否则客户端一定连不通。
-    #
-    # 实测 (RN 生成 + CC 连接 + 抓包, 端口 22168): 不 pin 时报
-    #     tls: failed to verify certificate:
-    #         x509: certificate signed by unknown authority
-    # 因为自签证书的签发者不在任何信任链里, 客户端没有理由信任它。
-    #
-    # 字段有两个坑, 都是实测踩出来的:
-    #   1. allowInsecure 在 Xray 26.x 已被移除:
-    #      "The feature \"allowInsecure\" has been removed and migrated to
-    #       pinnedPeerCertSha256"
-    #   2. pinnedPeerCertSha256 收**十六进制**字符串, 不是 base64, 也不是数组。
-    #      给 base64 会报 "encoding/hex: invalid byte", 给数组会报
-    #      "cannot unmarshal array into Go struct field TLSConfig"。
-    #
-    # ★ pin 不是"有证书文件就写" —— 判据与实测都收口在
-    #   conf/lib/cert.sh 的 x_cert_client_pin 里 (那里有完整的失败实录:
-    #   CDN-ECH 节点的边缘证书是公网 CA 签的, 源站证书算出来的 pin 必然
-    #   对不上 → "peer cert is unrecognized (against pinnedPeerCertSha256)")。
-    #
-    #   这里只回答一个问题: **TLS 是不是终止在本节点**。
-    #     direct-ECH  = 客户端直连 Xray 端口, 看到的就是 CERT_FILE → 是
-    #     CDN-ECH     = 连 CDN:443, 边缘出示自己的证书        → 不是
-    #     nginx 档    = 连 nginx:NPORT, 站点证书不一定是这张 → 不是
-    #   不是"本节点终结"时一律不写 pin; 用户明确要求用 XRAY_PIN_CERT=1 覆盖。
-    local CLIENT_PIN_FIELD=""
-    local _pin_here=0
-    [[ "${ACCESS_MODE:-}" != "nginx" && "${ECH_MODE:-}" != "cdn" ]] && _pin_here=1
-    local _pin_hex
-    _pin_hex=$(x_cert_client_pin "$CERT_FILE" "$_pin_here" "${XRAY_PIN_CERT:-0}")
-    if [[ -n "$_pin_hex" ]]; then
-        CLIENT_PIN_FIELD=",
-          \"pinnedPeerCertSha256\": \"$_pin_hex\""
-        print_info "客户端 pin 证书 SHA256: ${_pin_hex:0:16}..."
-    elif [[ -n "$CERT_FILE" ]]; then
-        print_info "客户端不写 pin: 证书由公网 CA 签发, 或 TLS 不由本节点终结 (正常校验即可)"
-    fi
+    # ★ 自签证书的 pin / xray JSON 的 CLIENT_PIN_FIELD 已在**写 YAML 之前**
+    #   算好 (mihomo 那段也要用同一份判断, 见上面的 mihomo_tls_block)。
+    #   这里不再重复计算 —— 重复算一份就一定会有一份漂移。
 
     if [[ "$VLESS_TRANSPORT" = "xhttp" ]]; then
         xray_net_conf="\"xhttpSettings\": {
@@ -1209,7 +1225,18 @@ EOF
     elif [[ "$ECH_MODE" = "cdn" ]]; then
         ech_param="&ech=$(urlencode "cloudflare-ech.com+https://dns.alidns.com/dns-query")"
     fi
-    echo "vless://${UUID}@${LINK_HOST}:${LINK_PORT}?encryption=${CLIENT_ENC:-none}&security=tls&sni=${CLIENT_SNI}&type=$([ "$VLESS_TRANSPORT" = "xhttp" ] && echo xhttp || echo ws)&path=$([ "$VLESS_TRANSPORT" = "xhttp" ] && echo "$XHTTP_PATH" || echo "$WS_PATH")${ech_param}#${PROTO}-${num2}" > "$SHARE_FILE"
+    # ★ 链接必须带 mode (审计 XHTTP-06): 以前这里是从零拼的查询串, 上面那个
+    #   已经拼好的 $linktype 从来没被用过 —— 于是链接里没有 mode, 客户端一律
+    #   退回 auto。而本仓库的载荷↔产物一致性闸门把 mode 当关键字段之后,
+    #   "产物有 mode、链接没有"会直接拒发。xhttp 还补 host 与 alpn=h2
+    #   (NekoBox/v2rayN 某些版本会丢 ALPN / HTTP Host)。
+    local link_qs
+    if [[ "$VLESS_TRANSPORT" = "xhttp" ]]; then
+        link_qs="encryption=${CLIENT_ENC:-none}&security=tls&sni=${CLIENT_SNI}&type=xhttp&path=${XHTTP_PATH}&mode=${XHTTP_MODE}&host=${CERT_DOMAIN}&alpn=h2"
+    else
+        link_qs="encryption=${CLIENT_ENC:-none}&security=tls&sni=${CLIENT_SNI}&type=ws&path=${WS_PATH}&host=${CERT_DOMAIN}"
+    fi
+    echo "vless://${UUID}@${LINK_HOST}:${LINK_PORT}?${link_qs}${ech_param}#${PROTO}-${num2}" > "$SHARE_FILE"
 
     print_ok "客户端 YAML: $OUT_FILE"
     print_ok "分享链接: $SHARE_FILE"

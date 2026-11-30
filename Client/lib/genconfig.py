@@ -500,8 +500,20 @@ def build_stream(node: dict, mode: str) -> dict:
                     #   形状与我们自己按 dl_* 生成的那份不完全一致；两份同时
                     #   写进去，实测主上行 200、下行永远没数据。
                     #   统一以 _xhttp_download_settings() 生成的顶层那份为准。
+                    #
+                    # ★ 但**不能**直接把它扔掉 (审计 XHTTP-03): 官方形态的
+                    #   XHTTP 链接里只有 host/path/mode/extra —— extra 里的
+                    #   downloadSettings 是那条链接**唯一**的下行来源。丢掉它
+                    #   等于把别的面板发出的分离节点导入成"合流"节点, 而且
+                    #   一点报错都没有。所以先把这份 StreamConfig 映射进内部
+                    #   模型 (node 的 dl_*), 再让 _xhttp_download_settings()
+                    #   按同一套规则重建 —— 私有参数 (dlad…) 优先, 因为那是
+                    #   本仓库自己发的链接, 字段更全。
                     if isinstance(parsed, dict):
-                        parsed.pop("downloadSettings", None)
+                        ds = parsed.pop("downloadSettings", None)
+                        if isinstance(ds, dict) and ds.get("address") \
+                                and not node.get("dl_address"):
+                            _absorb_download_settings(node, ds, stream)
                     xh["extra"] = parsed
             except (ValueError, TypeError):
                 pass
@@ -1116,6 +1128,59 @@ def load_nodes(nodes_dir: str, current_file: str) -> tuple:
         if name == cur_name:
             current = node
     return nodes, current
+
+
+def _absorb_download_settings(node, ds, stream):
+    """把官方形状的 `extra.downloadSettings` 映射进内部节点模型 (dl_*)。
+
+    ★ 为什么需要 (审计 XHTTP-03): 本仓库自己发的链接同时带私有 dl* 参数和
+      官方 extra；而**别的面板/GUI**发出的 XHTTP 链接通常只有
+      host/path/mode/extra —— extra.downloadSettings 是那条链接里唯一的
+      下行信息。以前这里直接 pop 掉它, 于是官方形态的分离节点导入后
+      "下行静默消失", REALITY 下 mode 还会退化成 stream-one (合流)。
+
+    ds 是**完整的 StreamConfig**:
+      address / port / network / security
+      tlsSettings{serverName,pinnedPeerCertSha256,…}
+      realitySettings{serverName,publicKey|password,shortId,spiderX}
+      xhttpSettings{path,mode,host,…}
+
+    只做"映射", 不直接落 JSON —— 重建仍然交给 _xhttp_download_settings(),
+    这样私有参数与官方 extra 两条来路得到的产物形状完全一致。
+    """
+    ds = ds or {}
+    node["dl_address"] = str(ds.get("address") or "").strip()
+    if ds.get("port"):
+        try:
+            node["dl_port"] = int(ds["port"])
+        except (TypeError, ValueError):
+            pass
+    # network 这一层在 xhttp 语境里只有 xhttp; 忽略 —— 免得把上行传输带歪。
+    sec = str(ds.get("security") or "").strip().lower()
+    if sec:
+        node["dl_security"] = sec
+    rs = ds.get("realitySettings") or {}
+    ts = ds.get("tlsSettings") or {}
+    xh = ds.get("xhttpSettings") or {}
+    # 下行 REALITY: 官方 schema 用 publicKey (客户端角色), Xray 服务端片段
+    # 里存的是 password —— 两个都认, 与 nodes.py 的取法保持一致。
+    if rs:
+        node["dl_sni"] = rs.get("serverName") or node.get("dl_sni")
+        node["dl_public_key"] = rs.get("publicKey") or rs.get("password") \
+            or node.get("dl_public_key")
+        node["dl_short_id"] = rs.get("shortId") or node.get("dl_short_id")
+        if rs.get("spiderX"):
+            node["dl_spider_x"] = rs["spiderX"]
+    if ts:
+        node["dl_sni"] = ts.get("serverName") or node.get("dl_sni")
+        if ts.get("pinnedPeerCertSha256"):
+            node["dl_pinned_cert_sha256"] = ts["pinnedPeerCertSha256"]
+    if xh:
+        node["dl_path"] = xh.get("path") or node.get("dl_path")
+        node["dl_mode"] = xh.get("mode") or node.get("dl_mode")
+        node["dl_host"] = xh.get("host") or node.get("dl_host")
+    if not node.get("dl_sni"):
+        node["dl_sni"] = node.get("sni") or (stream.get("tlsSettings") or {}).get("serverName")
 
 
 def _xhttp_download_settings(node, stream, xh):

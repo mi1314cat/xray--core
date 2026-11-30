@@ -25,6 +25,7 @@ CDN 档位下 Xray 绑定 0.0.0.0 是必须的 —— 只绑 127.0.0.1 的话 Cl
 回源直接被拒, 而面板显示一切正常。
 """
 
+import json
 import os
 import sys
 
@@ -107,6 +108,21 @@ def plan(protocol, transport, security, opts=None, tier=None):
     if not domain and (security == "tls" or tier == ACCESS_NGINX):
         errors.append("缺少域名 (TLS 要证书, nginx 档要挂站点)")
 
+    # ★ REALITY 的伪装目标 (dest/sni) 与 TLS 的证书同级 —— 缺了就是
+    #   "target": "" 的硬错误, 而片段在**共享 confdir** 里, 一个坏片段会让
+    #   整机的 inbound 全部起不来 (内核: please fill in a valid value for
+    #   "target")。以前这条链只有 TLS/nginx 档要域名, REALITY 档什么都不问,
+    #   于是菜单 13 的五个 REALITY 预置全都命中。修法有三层, 这是第一层
+    #   (报人话), node_build 里还有一层 (拒绝生成空 target)。
+    if security == "reality" and not (opts.get("dest") or opts.get("sni")
+                                      or opts.get("domain")):
+        errors.append(
+            "REALITY 需要伪装目标 (dest 或 sni/domain), 例如 www.cloudflare.com。\n"
+            "  原因: 空 target 是内核硬错误 (please fill in a valid value for \"target\"),\n"
+            "        而片段属于共享 confdir —— 会让整机所有节点都起不来。\n"
+            "  菜单 13 会用 domains.sh 现场优选一个伪装域名 (与菜单 7 的 Reality.sh 同源)。"
+        )
+
     # CDN 档位要求传输层能被 CDN 代理。
     # 裸 TCP / REALITY 走 CDN 是可行的 (Cloudflare 支持 Spectrum, 但那是
     # 付费档), 而默认的免费橙云只代理 HTTP(S) —— WS/gRPC/XHTTP 可以,
@@ -181,11 +197,25 @@ def plan(protocol, transport, security, opts=None, tier=None):
     #   修法: nginx 档位下, 用户没给 path 就**自己分配一个唯一前缀**。
     #   路径本来就该是唯一的 (同一台机器上多个 xhttp 节点共用 443,
     #   靠 path 区分), 而且不可猜 —— 固定的 "/" 等于把入口写在脸上。
-    #   CDN 档位不动: 那边 Cloudflare 直接回源到 xray 端口, 不经过 nginx,
-    #   "/" 不冲突; 而且改它会让已经发出去的订阅链接失效。
     #
-    #   显式传了 path (哪怕就是 "/") 一律尊重 —— 用户说了算。
-    if (tier == ACCESS_NGINX and transport in ("ws", "httpupgrade", "xhttp", "h2")
+    # ★ XHTTP 不分档位: **任何** xhttp 节点没给 path 都自动分配。
+    #   以前只有 nginx 档分配, 于是菜单 13 的 CDN 档 xhttp 节点
+    #   xhttpSettings 是 `{}` —— 内核把空 path 归一成 "/" (splithttp/config.go:
+    #   20-36), hub 的路径校验就变成"任何路径都收"; 而会话 id 取的是
+    #   Path[1:].split("/")[0], 客户端路径不是 "/" 时所有客户端会撞同一个
+    #   会话 id (hub.go:383-428)。生产 vless-xhttp-reality-31146 就是这个形态。
+    #   显式分配同时满足"路径即口令"这条官方建议, 也让服务端/客户端产物/
+    #   分享链接/downloadSettings 天然取到同一个值 (都来自这一个变量)。
+    if transport == "xhttp" and not opts.get("path"):
+        import secrets
+        nopts["path"] = "/" + secrets.token_hex(6)
+        print(f"[提示] XHTTP 节点未指定路径, 已自动分配 {nopts['path']}。\n"
+              f"       原因: 空 path 会被内核归一成 \"/\" —— 入口可探测,"
+              f"且不同客户端可能撞同一个会话 id。\n"
+              f"       服务端片段 / 客户端产物 / 分享链接 / downloadSettings"
+              f"用的是同一个值, 不用你手抄。",
+              file=sys.stderr)
+    elif (tier == ACCESS_NGINX and transport in ("ws", "httpupgrade", "h2")
             and not opts.get("path")):
         import secrets
         nopts["path"] = "/" + secrets.token_hex(6)
@@ -197,6 +227,17 @@ def plan(protocol, transport, security, opts=None, tier=None):
               f"       路径同时是这条节点的入口口令, 客户端产物/订阅里已经带上它,"
               f"不用你手抄。",
               file=sys.stderr)
+
+    # ---- downloadSettings 不写进**服务端**片段 (XHTTP 整理) ----
+    #
+    # ★ 内核的入站侧完全不读这个字段: 全仓 grep DownloadSettings 只有
+    #   客户端 dialer (splithttp/dialer.go:337-358) 与解析器 (transport_method.go)。
+    #   但它**会被解析并校验** —— 所以"以后顺手把片段改成 mode: stream-one"
+    #   这种运维操作会让整个 inbound 拒绝加载
+    #   (Can not use "downloadSettings" in "stream-one" mode)。
+    #   段落的真值改由分享元数据承担 (deploy.py 写 dl_* 那段), 链接/产物
+    #   都从那里取; 老片段里的字段仍然被 nodes.py 当兜底读, 不破坏存量。
+    nopts["strip_download_settings"] = True
 
     # ★ 必须把解析后的 security **按位置**传进去。
     #   build() 的第三个参数才是它真正用的加密层, opts 里的 "security" 它不看 ——
@@ -352,7 +393,8 @@ def plan(protocol, transport, security, opts=None, tier=None):
                   file=sys.stderr)
     if opts.get("alpn"):
         meta["alpn"] = opts["alpn"]
-    if opts.get("path"):
+    # ★ 用 nopts: path 可能在上面被自动分配 (opts 里仍然没有)。
+    if nopts.get("path"):
         meta["host_header"] = opts.get("host") or domain
 
     # ---- 上下行分离 ----
@@ -371,7 +413,7 @@ def plan(protocol, transport, security, opts=None, tier=None):
         meta["dl_port"] = int(opts.get("dl_port") or port)   # 会话表 per-inbound, 必须同端口
         meta["dl_security"] = opts.get("dl_security") or security
         meta["dl_mode"] = opts.get("dl_mode") or "stream-up"
-        meta["dl_path"] = opts.get("path") or "/"
+        meta["dl_path"] = nopts.get("path") or "/"
         # 回源 SNI 用下行自己的; 没有就沿用上行 (共用域名是正常用法)
         meta["dl_sni"] = (opts.get("dl_sni") or opts.get("sni") or domain)
         if meta["dl_security"] == "reality":
@@ -459,6 +501,70 @@ def _reality_pubkey_from_private(private_key):
         if m:
             return m.group(1)
     return ""
+
+
+def _xray_bin():
+    """定位内核二进制。返回路径或 None。
+
+    候选顺序与 _reality_pubkey_from_private 一致 (它已经证明可用):
+    XRAY_BIN 环境覆盖 → $XRAY_BASE/xrayls (生产安装名) → PATH 里的 xray。
+    """
+    import shutil
+    for cand in (os.environ.get("XRAY_BIN"),
+                 os.path.join(os.environ.get("XRAY_BASE", "/root/catmi/xray"), "xrayls"),
+                 os.path.join(os.environ.get("XRAY_BASE", "/root/catmi/xray"), "bin", "xray"),
+                 "/usr/local/bin/xray", "/usr/bin/xray", "xray"):
+        if not cand:
+            continue
+        exe = cand if os.path.isabs(cand) else shutil.which(cand)
+        if exe and os.path.isfile(exe) and os.access(exe, os.X_OK):
+            return exe
+    return None
+
+
+def kernel_check(fragment, conf_dir=None, timeout=30):
+    """把片段丢进一个临时 confdir 让内核 `run -test`, 返回 (ok, 输出)。
+
+    为什么要这一步 (审计 X-03): 片段是**共享 confdir** 的一部分
+    (`xrayls -confdir conf/`), 一个坏片段会让内核一个 inbound 都起不来 ——
+    不是"这个节点不可用", 是整台机器的节点全灭。而生成期就能发现的错误
+    (X-01 空 target / X-02 decryption×fallbacks) 以前一路静静落盘, 直到
+    下一次重启才爆。
+
+    临时目录里带上 00-base.json (日志/出站等公共段), 再放这一份片段 ——
+    与生产 confdir 的加载形态一致, 又不会被别处的坏片段连坐。
+
+    返回:
+      (True, 输出)   通过
+      (False, 输出)  内核拒绝 (输出里是内核原文)
+      (None, 原因)   本机找不到内核二进制 / 跑不起来 —— **能力缺失**,
+                     调用方决定放行还是拦 (不能假装校验过了)
+    """
+    import shutil
+    import subprocess
+    import tempfile
+    exe = _xray_bin()
+    if not exe:
+        return None, ("找不到 xray 内核二进制 (XRAY_BIN / $XRAY_BASE/xrayls / PATH 里的 xray)")
+    tmpd = tempfile.mkdtemp(prefix="xray-plan-check-")
+    try:
+        base = os.path.join(conf_dir or default_conf_dir(), "00-base.json")
+        if os.path.isfile(base):
+            try:
+                shutil.copy2(base, os.path.join(tmpd, "00-base.json"))
+            except OSError:
+                pass
+        with open(os.path.join(tmpd, "10-plan.json"), "w", encoding="utf-8") as fh:
+            json.dump(fragment, fh, ensure_ascii=False, indent=2)
+        try:
+            p = subprocess.run([exe, "run", "-test", "-confdir", tmpd],
+                               capture_output=True, text=True, timeout=timeout)
+        except Exception as e:                              # noqa: BLE001
+            return None, f"内核校验没跑起来: {e}"
+        out = ((p.stdout or "") + (p.stderr or "")).strip()
+        return ("Configuration OK." in out and p.returncode == 0), out
+    finally:
+        shutil.rmtree(tmpd, ignore_errors=True)
 
 
 def adopt(frag_path, domain=None, tier=None, path=None, conf_dir=None,
@@ -775,7 +881,40 @@ def _write_plan(r, conf_dir, share_dir):
     os.makedirs(conf_dir, exist_ok=True)
     os.makedirs(share_dir, exist_ok=True)
     tag = r.get("tag") or r["fragment"]["inbounds"][0]["tag"]
-    node_build.write(os.path.join(conf_dir, f"{tag}.json"), r["fragment"])
+    frag_path = os.path.join(conf_dir, f"{tag}.json")
+    node_build.write(frag_path, r["fragment"])
+
+    # ---- 内核闸门 (审计 X-03) ----
+    #
+    # ★ 落盘之后、写元数据之前，用**内核本人**把这份片段试一遍。
+    #   片段是共享 confdir 的一部分：坏片段不是"这个节点不可用"，是内核
+    #   一个 inbound 都起不来（整机节点全灭）。生成期就能发现的错误
+    #   （空 target、decryption × fallbacks …）必须在这里拦住。
+    #   失败 = 删掉刚写的片段 + 打印内核原文 + 返回 False（CLI 退出码非 0），
+    #   不写分享元数据、不配 nginx、不产生客户端产物 —— 否则用户会以为
+    #   节点建成了，而去重建一次。
+    _ok, _out = kernel_check(r["fragment"], conf_dir)
+    if _ok is None:
+        # 本机没有可用的内核二进制：这是"校验不了"，不是"校验失败"。
+        # 不能因此拒绝建节点（那会让面板在没装内核的机器上完全不可用），
+        # 但必须**明说**这道闸这次没生效。
+        print(f"[警告] 跳过内核校验: {_out}", file=sys.stderr)
+        print("       这份片段没有经过 xray run -test —— 上线前请自行校验。",
+              file=sys.stderr)
+    elif not _ok:
+        try:
+            os.unlink(frag_path)
+        except OSError:
+            pass
+        print("[错误] 生成的片段过不了内核校验，已删除，未写入任何元数据:",
+              file=sys.stderr)
+        print(f"       片段: {frag_path} (已删除)", file=sys.stderr)
+        for _ln in (_out or "").splitlines():
+            print(f"       {_ln}", file=sys.stderr)
+        print("       常见原因: REALITY 缺伪装目标 (target) / VLESS 会话加密与回落同开 /"
+              " 证书路径不存在", file=sys.stderr)
+        return False
+
     share_meta.save(share_dir, tag, r["meta"])
     ib = r["fragment"]["inbounds"][0]
     print(f"已写入片段: {conf_dir}/{tag}.json", file=sys.stderr)
@@ -921,8 +1060,7 @@ if __name__ == "__main__":
                 print("  - " + e, file=sys.stderr)
             sys.exit(1)
         if a.apply:
-            _write_plan(r, a.conf_dir, a.share_dir)
-            sys.exit(0)
+            sys.exit(0 if _write_plan(r, a.conf_dir, a.share_dir) else 1)
         _print_plan(r, protocol, transport, security, tier)
         sys.exit(0)
 
@@ -951,6 +1089,5 @@ if __name__ == "__main__":
     #   下一句去读文件才发现根本没有 —— 错位很远, 极难往回想。
     #   成因是 --apply 那段被写在了 `if a.config_json:` 里面, 只有 JSON 路径够得着。
     if a.apply:
-        _write_plan(r, a.conf_dir, a.share_dir)
-        sys.exit(0)
+        sys.exit(0 if _write_plan(r, a.conf_dir, a.share_dir) else 1)
     _print_plan(r, a.protocol, a.transport, a.security, a.tier)

@@ -22,6 +22,7 @@
 
 import json
 import os
+import sys
 import tempfile
 import uuid as _uuid
 
@@ -154,6 +155,18 @@ def _check_combo(protocol, transport, security, opts=None):
                 f"  CDN 与直连的差别只能体现在**网络路径**上 —— 两段 nginx "
                 f"都要 proxy_pass 到同一个 xray 端口。"
             )
+        # ③ 服务端**钉死** mode 时也一样: 上面的判断看的是客户端选的
+        #    xhttp_mode, 而服务端还能用 xhttp_server_mode 单独钉死。
+        #    内核 SplitHTTPConfig.Build() 对 "stream-one + downloadSettings"
+        #    是硬报错 (transport_method.go:510-513), 以前这一层没看它 ——
+        #    于是"手工把片段改成 stream-one"这条最像运维操作的路径会
+        #    让整个 confdir 起不来。
+        if (opts.get("xhttp_server_mode") or "").strip() == "stream-one":
+            raise NodeError(
+                "服务端 mode=stream-one 不能与 downloadSettings 同时存在。\n"
+                f"  内核原文: Can not use \"downloadSettings\" in \"stream-one\" mode.\n"
+                f"  去掉 xhttp_server_mode (让服务端接受三种), 或改用 stream-up。"
+            )
 
 
 def _stream_settings(transport, security, opts):
@@ -213,14 +226,31 @@ def _stream_settings(transport, security, opts):
         ss["tlsSettings"] = tls
 
     elif security == "reality":
+        # ★ 伪装目标 (dest/sni) 是 REALITY 的**一等公民**, 不能是可空的。
+        #
+        #   以前这里在 sni/domain 都空时写 `"target": ""` —— 而空串不是
+        #   "回退到 :443", 是内核的硬错误 (infra/conf/transport_security.go:88-90):
+        #       please fill in a valid value for "target"
+        #   更糟的是它挂在**共享 confdir** 里 (xrayls -confdir conf/): 一个
+        #   坏片段会让整个内核一个 inbound 都起不来。实测复现见审计 X-01。
+        #   所以这里当场合计出目标; 三个来源都空就直接拒绝生成, 绝不落空串。
+        _dest = (opts.get("dest") or "").strip()
+        _sni = (opts.get("sni") or opts.get("domain") or "").strip()
+        if not _dest:
+            if _sni:
+                _dest = f"{_sni}:443"
+            else:
+                raise NodeError(
+                    "REALITY 需要伪装目标 (dest 或 sni/domain), 例如 www.cloudflare.com。\n"
+                    "  原因: 内核把空的 realitySettings.target 当成硬错误 ——\n"
+                    "        please fill in a valid value for \"target\"\n"
+                    "        而片段属于**共享 confdir**, 一个坏片段会让整机的节点全部起不来。\n"
+                    "  给法: opts['dest']='www.cloudflare.com:443' 或 opts['sni']='www.cloudflare.com'。\n"
+                    "        菜单 13 会用 domains.sh 现场优选一个 (与菜单 7 的 Reality.sh 同一套)。"
+                )
         rs = {
-            # target 为空会写成 ":443" —— 内核能过 -test，真握手必然失败。
-            # 以前只回退 sni；xhttp REALITY 预置只填 domain 时 target 就成了
-            # ":443"（实测 42480 节点）。domain 也是合法的回退目标。
-            "target": opts.get("dest") or (
-                f"{(opts.get('sni') or opts.get('domain') or '').strip()}:443"
-                if (opts.get('sni') or opts.get('domain')) else ""),
-            "serverNames": [opts.get("sni") or opts.get("domain", "")],
+            "target": _dest,
+            "serverNames": [_sni or _dest.rsplit(":", 1)[0]],
             "privateKey": opts["private_key"],
             "shortIds": [opts.get("short_id", "")],
         }
@@ -573,9 +603,23 @@ def _settings(protocol, opts):
             out = {"clients": [client], "decryption": opts["encryption"]}
         else:
             out = {"clients": [client], "decryption": "none"}
+        # ★ VLESS 会话加密 (decryption=mlkem…) 与 fallbacks **互斥**。
+        #
+        #   内核 infra/conf/vless.go:155-157 是硬判断:
+        #       VLESS settings: "fallbacks" can not be used together with "decryption"
+        #   而这两个开关在菜单上是**两个独立的"安全加固"**, 叠起来就 100% 命中
+        #   (预置⑤ mlkem + 回落), 结果是整个 confdir 起不来 —— 整机节点全灭。
+        #   这里按"互斥"落: 有 decryption 就不发 fallbacks, 并把被丢掉的那一半
+        #   明说 (静默丢弃就是本项目最难查的那类缺陷)。
         fb = _fallbacks(opts, opts.get("_security") or "none", "vless")
         if fb:
-            out["fallbacks"] = fb
+            if out["decryption"] != "none":
+                print("[警告] VLESS 会话加密 (decryption) 与回落 (fallbacks) 互斥 —— 已不写 fallbacks。\n"
+                      "        内核原文: VLESS settings: \"fallbacks\" can not be used together with \"decryption\"\n"
+                      "        要回落就把会话加密关掉 (预置里选不带 ML-KEM 的档), 两者只能取一个。",
+                      file=sys.stderr)
+            else:
+                out["fallbacks"] = fb
         return out
 
     if protocol == "vmess":
@@ -600,7 +644,31 @@ def _settings(protocol, opts):
         return {"version": 2, "clients": [{"auth": opts["password"]}]}
 
     if protocol in ("socks", "http"):
-        return {"auth": opts.get("auth", "noauth")}
+        # ★ `auth:"password"` 只把 AuthType 设成 PASSWORD, 真正可用的凭据来自
+        #   `accounts:[{user,pass}]` (内核 infra/conf/socks.go:30-59 与
+        #   http.go:24-48 —— 两边都是 accounts/users + user/pass;
+        #   **HTTP 没有 auth 这个"认证方式"字段**, socks 才有)。
+        #   以前这里只写 auth, 于是预置路径建出来的 SOCKS5/HTTP 节点
+        #   **认证表是空的** —— 谁认证都失败, 而 `-test` 完全放行
+        #   (没账号不是配置错误)。菜单 3 的 conf/sock5.sh 与菜单 4 的
+        #   conf/http.sh 才是正确形状, 三条路必须一致:
+        #       socks → {"auth":"password","accounts":[{"user","pass"}]}
+        #       http  → {"accounts":[{"user","pass"}]}   (没有 auth)
+        #   ★ 认证表按**凭据是否存在**决定, 不再看 auth 这个位: http 侧
+        #     内核根本不读 auth, 把"要不要写 accounts"挂在它上面, 换个调用方
+        #     少传一个 auth 就会静默丢掉用户填的账号密码。
+        out = {}
+        if protocol == "socks":
+            out["auth"] = opts.get("auth", "noauth")
+        _u = (opts.get("username") or "").strip()
+        _need_pw = (opts.get("auth") == "password") or \
+                   (protocol == "http" and bool(_u))
+        if _need_pw and _u:
+            out["accounts"] = [{"user": _u, "pass": opts.get("password") or ""}]
+        elif _need_pw:
+            print("[警告] 这条 %s 节点要认证, 但没给用户名 —— "
+                  "认证表为空, 客户端一律连不上。" % protocol, file=sys.stderr)
+        return out
 
     raise NodeError(f"未知协议: {protocol}")
 

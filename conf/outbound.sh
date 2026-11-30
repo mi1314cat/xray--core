@@ -369,7 +369,11 @@ parse_hysteria2() {
     fi
     OB_SNI=$(get_param "$qs" sni); [[ -z "$OB_SNI" ]] && OB_SNI=$(get_param "$qs" peer)
     [[ -z "$OB_SNI" ]] && OB_SNI=$OB_ADDR
-    OB_PIN=$(get_param "$qs" pin)
+    # ★ pinSHA256 是 mihomo/官方 URI 的口径 (它的转换器只认这个名字),
+    #   pin/pinnedPeerCertSha256/sha256 是各代脚本与 Xray 侧的口径。全都认,
+    #   否则"自己发出去的链接自己导入丢 pin"。写法与 hysteria2.sh 双写一致。
+    OB_PIN=$(get_param "$qs" pinSHA256)
+    [[ -z "$OB_PIN" ]] && OB_PIN=$(get_param "$qs" pin)
     [[ -z "$OB_PIN" ]] && OB_PIN=$(get_param "$qs" pinnedPeerCertSha256)
     [[ -z "$OB_PIN" ]] && OB_PIN=$(get_param "$qs" sha256)
     # 老版分享链接带 hpkp=AA:BB:..:FF 的证书指纹（去冒号转小写 hex 即可）
@@ -411,6 +415,14 @@ parse_vless() {
     OB_SID=$(get_param "$qs" sid)
     OB_SPX=$(get_param "$qs" spx);         [[ -z "$OB_SPX" ]] && OB_SPX=/
     OB_FLOW=$(get_param "$qs" flow)
+    # ★ VLESS 的 `encryption` 是**用户级**字段 (不是 streamSettings), 与
+    #   服务端的 decryption 成对。以前这里完全不解析、vless_json 里写死
+    #   "none" —— 导入本面板自己发出的 ML-KEM 节点 (菜单 5/7/10/11 与
+    #   预置①③⑤) 得到的出站会跳过 VLESS Encryption, 而服务端要求 ML-KEM
+    #   会话: 握手必然失败。缺省仍是 none (普通节点)。
+    #   内核 infra/conf/vless.go:337-380 只接受
+    #   mlkem768x25519plus.<native|xorpub|random>.<0rtt|1rtt>.<key> 或 none。
+    OB_ENC=$(get_param "$qs" encryption);  [[ -z "$OB_ENC" ]] && OB_ENC=none
     OB_WS_PATH=$(get_param "$qs" path);    [[ -z "$OB_WS_PATH" ]] && OB_WS_PATH=/
     OB_WS_HOST=$(get_param "$qs" host)
     OB_GRPC=$(get_param "$qs" serviceName);[[ -z "$OB_GRPC" ]] && OB_GRPC=grpc
@@ -689,7 +701,7 @@ vless_json() { # $1=tag
         --arg fp "$OB_FP" --arg pub "$OB_PUB" --arg sid "$OB_SID" --arg spx "$OB_SPX" \
         --arg wsp "$OB_WS_PATH" --arg wsh "$OB_WS_HOST" --arg grpc "$OB_GRPC" \
         --arg xp "$OB_XHTTP_PATH" --arg xh "$OB_XHTTP_HOST" --arg send "$OB_SEND" \
-        --arg ech "$OB_ECH" \
+        --arg ech "$OB_ECH" --arg enc "${OB_ENC:-none}" \
         --arg pool "$OB_POOL" \
         '
         def settings:
@@ -708,7 +720,7 @@ vless_json() { # $1=tag
                   + (if $pool != "" then {pool: {prefix:($pool|split("|")[0]), address:($pool|split("|")[1])}} else {} end)),
          outbounds: [{protocol:"vless", tag:$tag,
                       settings:{vnext:[{address:$addr, port:($port|tonumber),
-                                        users:[{id:$uuid, encryption:"none", flow:$flow}]}]},
+                                        users:[{id:$uuid, encryption:$enc, flow:$flow}]}]},
                       streamSettings: settings}
                      + (if $send != "" then {sendThrough:$send} else {} end)]}'
 }
@@ -1306,6 +1318,10 @@ wizard_vless() {
         *) OB_SEC=none ;;
     esac
     OB_FLOW=$(safe_read "Flow(可空, 默认不填)" "")
+    # ★ 手工建 VLESS 出站默认无会话加密。这里必须**显式重置** —— OB_* 是
+    #   全局变量, 上一次导入的链接若带 encryption=mlkem…, 会静默带进这条
+    #   新出站 (自己以为自己什么都没填)。
+    OB_ENC=""
     OB_WS_PATH=/; OB_WS_HOST=""; OB_GRPC=grpc; OB_XHTTP_PATH=/; OB_XHTTP_HOST=""
     case "$OB_NET" in
         ws)    OB_WS_PATH=$(safe_read "WS Path" "/"); OB_WS_HOST=$(safe_read "WS Host(可空)" "") ;;
