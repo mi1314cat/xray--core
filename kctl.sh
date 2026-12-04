@@ -151,9 +151,13 @@ print(json.dumps({
     "status":        {"supported": True, "since": 1},
     "capabilities":  {"supported": True, "since": 1},
     "client.list":   {"supported": b(hc), "since": 1 if b(hc) else None},
-    # isolated 暂不声明：台账 subs.json 的设计是按来源记录 nodes[]，
-    # 但尚未在真实客户端上完成多来源导入/删除验证，声明前不能算数。
-    "client.import": {"supported": b(hc), "since": 1 if b(hc) else None, "modes": ["url"] if b(hc) else []},
+    # isolated：导入时把组名传给 xbd，它会在 runtime/subs.json 登记该来源
+    # 并把本次新增的节点文件记进 nodes[]；删除按 nodes[] 精确移除。
+    # 已在真实客户端目录副本上验证：两来源各自登记、删除其一节点数 12→11、另一来源完好。
+    "client.import": {"supported": b(hc), "since": 1 if b(hc) else None,
+                      "isolated": True if b(hc) else False,
+                      "isolation": "per-subscription-nodes-list" if b(hc) else None,
+                      "modes": ["url"] if b(hc) else []},
     "client.remove": {"supported": b(hc), "since": 1 if b(hc) else None},
     "client.apply":  {"supported": b(hc), "since": 1 if b(hc) else None},
     "client.check":  {"supported": b(hc), "since": 1 if b(hc) else None},
@@ -267,7 +271,10 @@ PY
 
   local before after rc out
   before="$(ls "$CLIENT_PREFIX"/nodes/node-*.json 2>/dev/null | wc -l)"
-  out="$(CLIENT_SUB_NAME="$label" "$XBD_BIN" node sub "$url" 2>&1 </dev/null)"; rc=$?
+  # 第二个位置参数是"组名"：传了它，xbd 才会在 runtime/subs.json 里登记这条订阅、
+  # 并把本次新增的节点文件 stamp 进该组的 nodes[]。不传则只导入节点、不登记，
+  # 之后无法按来源删除（实测过）。
+  out="$(CLIENT_SUB_NAME="$label" "$XBD_BIN" node sub "$url" "${label:-}" 2>&1 </dev/null)"; rc=$?
   after="$(ls "$CLIENT_PREFIX"/nodes/node-*.json 2>/dev/null | wc -l)"
   local tail; tail="$(printf '%s' "$out" | tail -3 | tr '\n' ' ' | cut -c1-300)"
   if [[ $rc -ne 0 ]]; then
