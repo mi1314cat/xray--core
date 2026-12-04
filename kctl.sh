@@ -135,7 +135,10 @@ PY
 cmd_capabilities() {
   local role; role="$(detect_role)"
   local has_client="false" has_server="false"
-  [[ -n "$XBD_BIN" || -n "$CLIENT_PREFIX" ]] && has_client="true"
+  # 同理：必须有真实的客户端前缀目录（含 nodes/）才算具备客户端能力
+  if [[ -n "$XBD_BIN" && -n "$CLIENT_PREFIX" && -d "$CLIENT_PREFIX/nodes" ]]; then
+    has_client="true"
+  fi
   [[ -d "$ROOT/conf" ]] && has_server="true"
   emit "$(python3 - "$role" "$has_client" "$has_server" "$SCHEMA" "$CLIENT_PREFIX" <<'PY'
 import json, sys
@@ -148,6 +151,8 @@ print(json.dumps({
     "status":        {"supported": True, "since": 1},
     "capabilities":  {"supported": True, "since": 1},
     "client.list":   {"supported": b(hc), "since": 1 if b(hc) else None},
+    # isolated 暂不声明：台账 subs.json 的设计是按来源记录 nodes[]，
+    # 但尚未在真实客户端上完成多来源导入/删除验证，声明前不能算数。
     "client.import": {"supported": b(hc), "since": 1 if b(hc) else None, "modes": ["url"] if b(hc) else []},
     "client.remove": {"supported": b(hc), "since": 1 if b(hc) else None},
     "client.apply":  {"supported": b(hc), "since": 1 if b(hc) else None},
