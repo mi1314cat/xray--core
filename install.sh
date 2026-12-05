@@ -49,6 +49,12 @@
 #      被优先采用, 旧面板里一个已修掉的缓存 bug 让整个子菜单点不动, 而
 #      用户看到的现象是"GitHub 上是好的, 我这里坏"。
 #      详见下面「面板自身」那一段。
+#
+#   C) **kctl.sh 既不属 A 也不属 B** —— 它是 PCC (kernelcli) 的 Core CLI 适配层,
+#      必须**留在安装根**让别的进程按路径找到: 服务端 $SRV_ROOT/kctl.sh,
+#      客户端 $CLI_PREFIX/kctl.sh。面板跑完就没了, 所以不能像面板那样只缓存。
+#      原来它压根不在分发里 (V-00), 生产机上 PCC 的 CLI 通道整条不可用。
+#      落地规矩: 失败只 warn、绝不删旧文件、绝不让安装失败。见「kctl 落地」。
 # =============================================================
 
 set -uo pipefail
@@ -412,6 +418,11 @@ run_panel_update() {   # 手动: 强制取远端最新版
         2)  warn "暂时连不上 GitHub —— 保留本机这份 (不影响使用)" ;;
         *)  warn "这次没更新成, 保留本机这份" ;;
     esac
+    # ★ kctl 与面板是同一个仓库、同一次发布 —— 用户明说"更新面板"的时候
+    #   顺手把它一并刷到远端最新版 (强制远端, 不吃"本地优先")。
+    #   这样老机器 (根本还没有 kctl) 走 update-panel 也能补上;
+    #   panel-rollback 只管面板, kctl 不回退 —— 它不参与面板渲染, 新版对它无害。
+    kctl_land "$SRV_ROOT" 1 || true
     return 0
 }
 
@@ -459,6 +470,94 @@ show_panel_status() {
     [[ -s "$PANEL_DIR/VERSION" ]] && say "版本文件: $(head -1 "$PANEL_DIR/VERSION")"
 }
 
+# ---------------------------------------------------------------- kctl 落地
+# ★ V-00 审计结论: **kctl.sh 根本不在任何安装器里**。
+#   面板由 xray-panel.sh 自己取到 /tmp 缓存、conf/ 也由它铺, 客户端走发布包
+#   (Client/xbd-client.tar.*), 而 install.sh 只 _get 三个脚本 —— xray-panel.sh
+#   (run_server) / Client/l.sh (run_client) / uninstall*.sh。于是生产机上
+#   `kctl.sh` 压根不存在, PCC 的 kernelcli 找不到它, Core CLI 通道整条不可用,
+#   只能退回 native-cli / 片段模式。
+#
+#   这里把它当成"要落到**安装根**的文件" —— 和面板同一套取自/校验/回滚规矩,
+#   但有一条根本区别: 面板是在 /tmp 里跑一次就走的, kctl **必须留在盘上**,
+#   因为它是被别的进程 (kernelcli) 按路径找的。
+#
+#   落点由 kctl.sh:79-96 自己决定, 不用猜:
+#     _script_dir = 文件所在目录
+#     _is_root(): 有 conf/ | nodes/ | xray-panel.sh | Client/bin/xbd 才算安装根
+#   所以:
+#     · 服务端 $SRV_ROOT/kctl.sh   → 安装后有 conf/ → ROOT 自己, role=server
+#     · 客户端 $CLI_PREFIX/kctl.sh → 前缀里有 nodes/ → CLIENT_PREFIX 也是它,
+#       bin/xbd 在 → client.* 能力全开, role=client
+#   两处都**不需要** XRAY_ROOT。反之, 把 kctl.sh 跟面板一样丢在 /tmp 或
+#   放在 SRV_ROOT 的父目录, 它就会 DEPENDENCY_MISSING 退出 —— 等于没装。
+KCTL_NAME="kctl.sh"
+
+# <安装根> [0=本地优先 1=强制远端]  → 0 已就位(含"本来就有且同内容") / 1 没落成
+#
+# ★ **绝不让安装失败**: kctl 是可选能力, 面板与内核不受影响。
+# ★ **绝不删旧文件**: 取不到就保留本机那份。唯一被删的是本次的 *.tmp。
+# ★ 升级必须能拿到新版: 走 remote=1 时用 _fetch 绕开"本地优先" ——
+#   _get 的第一条规矩是"本机那份赢", 而本机躺着的 kctl 正是上次装的那份,
+#   用它等于装过一次就永远旧版 (面板 2026-10-15 就是这么坏的, 见上面那段)。
+kctl_land() { # <安装根> [0|1]
+    local root="${1:-}" remote="${2:-0}" dest tmp had=0 why=""
+    [[ -n "$root" && "$root" != "/" ]] || return 1
+    dest="$root/$KCTL_NAME"
+    tmp="$dest.tmp"          # 先落 .tmp 再 mv: 不留半截文件
+    [[ -s "$dest" ]] && had=1
+    mkdir -p "$root" 2>/dev/null || {
+        warn "kctl 未能落地 ($root 建不出来) —— PCC 的 CLI 通道不可用"
+        return 1
+    }
+
+    if [[ "$remote" == "1" ]]; then
+        _fetch "$KCTL_NAME" "$tmp" "${PANEL_BUDGET:-20}" || true
+    else
+        _get "$KCTL_NAME" "$tmp" || true
+    fi
+
+    if [[ ! -s "$tmp" ]]; then
+        why="取不到 (镜像链不通 / 源里没有)"
+    elif ! _looks_like_script "$tmp"; then
+        why="取回的不是脚本 (404 页 / 反代拦截页)"
+    elif ! bash -n "$tmp" 2>/dev/null; then
+        why="取回的 kctl.sh 语法不过 (bash -n)"
+    elif (( had )) && cmp -s "$dest" "$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        # 权限被改坏时顺手修回来: 600 的 kctl 用 `bash kctl.sh` 还能跑, 但
+        # `./kctl.sh` / 直接 exec 会 permission denied —— 那种"只坏一半"最难查。
+        [[ -x "$dest" ]] || { chmod 0755 "$dest" 2>/dev/null && say "kctl 可执行位已修复: $dest"; }
+        return 0
+    fi
+
+    if [[ -n "$why" ]]; then
+        rm -f "$tmp"
+        if (( had )); then
+            # 老机器: 旧的那份一个字节都不动
+            warn "kctl.sh 这次没更新上 ($why) —— 保留本机已有那份, 不影响使用"
+        else
+            warn "kctl 未能落地 —— PCC 的 CLI 通道不可用 ($why)"
+        fi
+        return 1
+    fi
+
+    # chmod 在 mv 之前: mv 保留权限, 落地那一刻就是可执行的, 不存在"文件在但跑不了"的窗口
+    chmod 0755 "$tmp" 2>/dev/null || { rm -f "$tmp"; warn "kctl 未能落地 —— 设权限失败"; return 1; }
+    if ! mv -f "$tmp" "$dest" 2>/dev/null; then
+        rm -f "$tmp"
+        if (( had )); then
+            warn "kctl.sh 落地失败 ($dest 写不进去) —— 保留本机已有那份"
+        else
+            warn "kctl 未能落地 —— PCC 的 CLI 通道不可用 (写不进 $root)"
+        fi
+        return 1
+    fi
+    chmod 0755 "$dest" 2>/dev/null
+    ok "kctl 已就位: $dest  ${DIM}(bash kctl.sh version --json)${RST}"
+    return 0
+}
+
 # ---------------------------------------------------------------- 服务端
 run_server() {
     if srv_installed; then
@@ -471,7 +570,7 @@ run_server() {
     fi
 
     TMP="${TMP:-$(mktemp -d)}"
-    local rc=0
+    local rc=0 upd=0
     # ★ 进门先看一眼远端 —— 但**绝不为它停下**。
     # ★ 每次进门都查 —— **不要**加"是不是终端"这类条件。
     #   第一版加过, 结果是"交互式进来会更新、管道/脚本进来永远不更新",
@@ -480,6 +579,7 @@ run_server() {
     if [[ "${XRAY_NO_UPDATE:-0}" == "1" || "${XRAY_UPDATE_BUDGET:-20}" == "0" ]]; then
         say "已跳过更新检查 (XRAY_NO_UPDATE=1 / 时限为 0)"
     else
+        upd=1
         printf '  %s[--]%s 检查面板更新...' "$CYN" "$RST"
         panel_autoupdate || rc=$?
         printf '\r                                          \r'
@@ -510,6 +610,21 @@ run_server() {
     else
         panel_warn_stray
     fi
+
+    # ★ kctl 必须在 exec 进面板**之前**落地: exec 之后这个进程就变成面板了,
+    #   面板装完内核不会回头调 install.sh —— 在这儿不落, 生产机上就永远没有。
+    #   落点 $SRV_ROOT 在安装/升级途中只被 mkdir -p 触碰, bin/xray_install.sh
+    #   不删安装根, 所以先落的文件能活到装完。
+    #
+    #   什么时候强制走远端 (升级路径):
+    #     · 面板刚被换成新版 (rc=0) —— kctl 与面板同仓库、同一次发布, 一起刷。
+    #   本机**还没有** kctl 时不强制远端: 走 _get 的"本地优先" ——
+    #   从仓库检出跑 (bash install.sh) 的话, 旁边那份就是这个版本的 kctl,
+    #   一次网络都不该发; 老机器 (没有本地那份) 才会真去远端取, 于是也补得上。
+    local kremote=0
+    (( upd == 1 && rc == 0 )) && kremote=1
+    kctl_land "$SRV_ROOT" "$kremote" || true
+
     exec bash "$p"
 }
 
@@ -530,6 +645,17 @@ run_client() {
         case "$a" in update|--update|-u|upgrade) force=1 ;; esac
     done
     [[ "$force" == "1" ]] && { FORCE_REMOTE=1; say "按要求取远端最新版（不进入面板）"; }
+
+    # 客户端侧也吃同一份 kctl (client.list / import / remove / apply / check) ——
+    # 这些命令就是 kernelcli 在**客户端机器**上要的那几个。
+    # 落点 $CLI_PREFIX 满足 kctl.sh:85 的 _is_root (前缀里有 nodes/), 且
+    # bin/xbd 就在旁边 → role=client, XBD_BIN 也能自己找到。
+    # ★ 只在安装根**已经存在**时落: 不拿 kctl 去预先创建前缀 ——
+    #   否则 cli_installed() (只判 -d) 会把一个半截目录报成"客户端已安装"。
+    #   代价: 全新客户端那一次 (前缀还不存在) 落不了, 装完再进一次
+    #   `install.sh client` 或 `client update` 就会落。要"首次就带上"得把
+    #   kctl.sh 打进发布包 (Client/RUN.sh 的拷贝清单), 属发布流程, 见交付说明。
+    [[ -d "$CLI_PREFIX" ]] && { kctl_land "$CLI_PREFIX" 0 || true; }
 
     if [[ "$force" == "0" ]] && cli_installed && [[ -x "$CLI_PREFIX/bin/xbd" ]]; then
         # 已经是客户端了 —— 直接进面板
