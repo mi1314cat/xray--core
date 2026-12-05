@@ -363,29 +363,66 @@ cmd_client_action() {  # check|apply
 cmd_server_nodes() {
   # 首选项目自带的 nodes.py（原生 JSON 输出）；没有就退回只读解析 conf/*.json。
   # 实测：有的安装目录里没有 conf/lib/nodes.py，直接报错会让 PCC 误判为"不具备该能力"。
+  #
+  # ★ 两条路径的**计数口径必须一致**，且都必须自己说明"我是不是降级视图"。
+  #   理由：生产上 fallback 才是常态（install.sh 不铺 conf/，conf/ 由面板取到
+  #   /tmp 缓存，重启即空），所以 PCC 看到的 node_count 基本上来自 fallback。
+  #   以前 fallback 不跳 `*-front`（nodes.py:283 会跳），而 REALITY 前置是同一
+  #   片段里的第二个入站、**不是节点** —— 每个跨层分离节点因此多算一条，
+  #   面板上的节点数比真实的、客户端能连的多 (V-73)。
+  #   字段仍比 nodes.py 薄（无 sni/path/凭据/分享链接），所以两路都显式带
+  #   degraded / rich：调用方不必靠"字段缺没缺"猜自己在看哪个视图。
   local npy="$ROOT/conf/lib/nodes.py" out rc
   if [[ -f "$npy" ]]; then
     out="$(python3 "$npy" "$ROOT/conf" json 2>/dev/null)"; rc=$?
-    if [[ $rc -eq 0 && -n "$out" ]]; then emit "$out" "ok"; return 0; fi
+    if [[ $rc -eq 0 && -n "$out" ]]; then
+      # 统一信封：主路径补 node_count（nodes.py 只给 nodes/unreadable）与
+      # 非降级标记。解析失败就落到 fallback，不把半截输出发给调用方。
+      out="$(printf '%s' "$out" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+if not isinstance(d, dict):
+    sys.exit(1)
+d["node_count"] = len(d.get("nodes") or [])
+d["source"] = "conf/lib/nodes.py"
+d["degraded"] = False
+d["rich"] = True
+print(json.dumps(d, ensure_ascii=False))
+' 2>/dev/null)" || out=""
+      [[ -n "$out" ]] && { emit "$out" "ok"; return 0; }
+    fi
   fi
   out="$(python3 - "$ROOT/conf" <<'PY'
 import json, os, sys, glob
 cdir = sys.argv[1]
-nodes = []
+nodes, bad = [], []
 for p in sorted(glob.glob(os.path.join(cdir, "*.json"))):
     base = os.path.basename(p)
     if base.startswith("00-"):
         continue
     try:
         doc = json.load(open(p, encoding="utf-8"))
-    except Exception:
+    except Exception as e:
+        bad.append([base, str(e)[:120]])
+        continue
+    if not isinstance(doc, dict):
+        bad.append([base, "顶层不是对象"])
         continue
     for ib in (doc.get("inbounds") or []):
         tag = ib.get("tag") or base[:-5]
+        # REALITY 前置 (#4118) 只做握手再 fallback 进同一个 xhttp 入站，
+        # 不是节点：算进来会让 node_count 偏大，且它没有公钥/路径。
+        # 判据与 nodes.py:283 完全一致（取入站 tag，不看文件名）。
+        if str(ib.get("tag") or "").endswith("-front"):
+            continue
         nodes.append({"id": tag, "tag": tag, "protocol": ib.get("protocol", ""),
                       "port": ib.get("port"), "file": base})
-print(json.dumps({"node_count": len(nodes), "nodes": nodes,
-                  "source": "conf/*.json (fallback)"}, ensure_ascii=False))
+print(json.dumps({"node_count": len(nodes), "nodes": nodes, "unreadable": bad,
+                  "source": "conf/*.json (fallback)",
+                  "degraded": True, "rich": False,
+                  "degraded_reason": "conf/lib/nodes.py 缺失或不可用：只读解析 conf/*.json，"
+                                     "无 sni/path/凭据/分享链接字段"},
+                 ensure_ascii=False))
 PY
 )"; rc=$?
   [[ $rc -ne 0 || -z "$out" ]] && { JSON=1; _json_fail INTERNAL "读取服务端节点失败" "null" 1; }
