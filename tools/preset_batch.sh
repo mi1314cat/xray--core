@@ -223,6 +223,15 @@ for spec in "${SPECS[@]}"; do
   enh=$(x_preset_field "$proto" "$idx" 6); enh=${enh:-none}
 
   SPLIT=""; DL_DOMAIN=""; ECH_ON="no"; VISION_ON="no"; SPLIT_DLSEC=""
+  # ★ 证书路径必须**每轮重置**, 且不能只在下面的 TLS 分支里初始化 (V-70)。
+  #   :389 原来只在 tls/nginx/reality 那一大段里赋值, 而 :457 拼 opts 时无条件
+  #   引用 $CERT_FILE/$KEY_FILE —— 于是 security=none 的预置 (如 vless:3
+  #   后量子裸 TCP) 在 `set -u` 下直接 `CERT_FILE: unbound variable`, 命令替换
+  #   整段失败、opts_json 变空串, deploy.py 报"缺少必填参数: --protocol...",
+  #   节点一条都建不出来 (批次 1 实测: 完成 0 成功 1 失败, conf/ 为空)。
+  #   放这里而不是"外层初始化一次": 混跑时 (vless:4 TLS → vless:3 none) 上一轮
+  #   的证书会被下一轮的明文节点继承, 于是裸 TCP 片段里凭空多出一对 TLS 证书。
+  CERT_FILE=""; KEY_FILE=""
   [[ ",$enh," == *",ech,"* ]] && ECH_ON="yes"
   [[ ",$enh," == *",vision,"* ]] && VISION_ON="yes"
   if [[ "$tier" == split:* ]]; then
@@ -386,6 +395,8 @@ PY
     #   也对 —— 上下行仍然分开, 只是都从同一个地址进)。
     # TLS 档位找证书（nginx 档由 nginx 终结，不需要 Xray 带证书）。
     # 找不到就明确拒绝 —— 不能生成一个“配置合法、握手必失败”的节点。
+    # 这里清空是给"同一轮里改了域名"的路径用的；真正的保障是循环开头
+    # (:234) 那份初始化 —— 非 TLS 预置根本进不到这个 if 里 (V-70)。
     CERT_FILE=""; KEY_FILE=""
     if [[ "$sec" == "tls" && "$tier" != "nginx" ]]; then
         if declare -F x_cert_find_for_domain >/dev/null 2>&1; then
