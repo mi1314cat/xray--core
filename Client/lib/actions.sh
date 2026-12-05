@@ -1388,7 +1388,13 @@ cmd_node_remove() {
   ok "已删除 $base"
   # ★ 订阅登记里可能还记着这个文件: 不清掉的话, prune 会拿一个不存在的路径
   #   去读 (FileNotFoundError), 而"节点已删但订阅还记着"本身就是脏数据。
-  python3 "$XBD_LIBDIR/subs.py" list "$XBD_PREFIX" >/dev/null 2>&1 &&   python3 - "$XBD_PREFIX" "$(basename "${file:-}")" <<'PYX' 2>/dev/null || true
+  # ★ 这里必须用上面已经算好的 $base。历史 bug: 原来写的是
+  #   "$(basename "${file:-}")" —— 本函数里从来没有 $file 这个变量, 于是
+  #   basename "" 报错，又被后面的 2>/dev/null || true 一起吞掉, 结果
+  #   runtime/subs.json 里的条目永远删不掉（静默失效）。
+  #   现在: 名字取对了, 且真的失败时留一句 warn, 不再假装成功。
+  if python3 "$XBD_LIBDIR/subs.py" list "$XBD_PREFIX" >/dev/null 2>&1; then
+    if ! python3 - "$XBD_PREFIX" "$base" <<'PYX' 2>/dev/null
 import json, os, sys
 p = os.path.join(sys.argv[1], "runtime", "subs.json")
 try:
@@ -1405,7 +1411,10 @@ for s in d.get("subs") or []:
 if ch:
     json.dump(d, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 PYX
-
+    then
+      warn "订阅台账清理失败: $base 可能仍记在 $XBD_RUNTIME/subs.json"
+    fi
+  fi
 }
 
 # 节点延时：真实发一次请求测完整往返，比 TCP ping 准
@@ -1981,8 +1990,45 @@ _xbd_set_port() {
 # ---------------------------------------------------------------------------
 # 状态 / 诊断
 # ---------------------------------------------------------------------------
+# --json 在前面的"未安装/自定义前缀"两条早退路径上也必须成立。
+# 这两条路径以前只打印人读文本, 于是 `xbd status --json` 拿到一堆中文,
+# 解析方只能当失败处理; kctl.sh 头部却写着"原生支持", 两边对不上。
+_xbd_status_json_stub() {   # $1=mode  $2=installed(0|1)  $3=message
+  python3 - "$1" "$2" "${3:-}" "$XBD_PREFIX" <<'PY'
+import json, os, sys
+mode, installed, msg, prefix = sys.argv[1], sys.argv[2] == "1", sys.argv[3], sys.argv[4]
+doc = {"mode": mode, "installed": installed, "prefix": prefix,
+       "message": msg, "source": "actions.sh:cmd_status(degraded)"}
+ports = {}
+try:
+    for line in open(os.path.join(prefix, "config", "ports.env"), encoding="utf-8"):
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            ports[k.strip()] = v.strip()
+except OSError:
+    pass
+if ports:
+    doc["ports"] = ports
+print(json.dumps(doc, ensure_ascii=False, indent=2))
+PY
+}
+
 cmd_status() {
+  # --quick / --json 顺序无关、可同时给。以前只认第一个位置的 --quick,
+  # 而 state.py 本来就支持 --json（state.py:424）, 只是这里没透传。
+  local want_json=0 want_quick=0 a
+  for a in "$@"; do
+    case "$a" in
+      --quick) want_quick=1 ;;
+      --json)  want_json=1 ;;
+    esac
+  done
   if [ ! -x "$XBD_XRAY" ]; then
+    if [ "$want_json" = 1 ]; then
+      _xbd_status_json_stub not-installed 0 "尚未安装（找不到 $XBD_XRAY）"
+      return 2
+    fi
     warn "尚未安装（找不到 $XBD_XRAY）"
     info "安装: xbd install"
     return 2
@@ -1990,6 +2036,10 @@ cmd_status() {
   # 自定义前缀没有自己的 systemd 单元：单元名是全系统共用的，不能拿
   # 生产的 xray-client.service 冒充“本目录在运行”。只报文件级事实。
   if [ "$XBD_PREFIX" != "/opt/xray-browser-dialer" ]; then
+    if [ "$want_json" = 1 ]; then
+      _xbd_status_json_stub degraded 1 "自定义前缀（测试/多实例），未安装 systemd 单元，不读取共享的生产服务状态"
+      return 0
+    fi
     warn "自定义前缀（测试/多实例）: $XBD_PREFIX"
     info "  未安装 systemd 单元，不读取共享的生产服务状态"
     info "  内核: $(first_line "$XBD_XRAY" version)"
@@ -2000,9 +2050,10 @@ cmd_status() {
     info "  手动运行: $XBD_SCRIPTS/run-xray.sh"
     return 0
   fi
-  local quick=""
-  [ "${1:-}" = "--quick" ] && quick="--quick"
-  XBD_PREFIX="$XBD_PREFIX" python3 "$XBD_LIBDIR/state.py" $quick
+  local args=()
+  [ "$want_quick" = 1 ] && args+=(--quick)
+  [ "$want_json" = 1 ] && args+=(--json)
+  XBD_PREFIX="$XBD_PREFIX" python3 "$XBD_LIBDIR/state.py" ${args[@]+"${args[@]}"}
 }
 
 # ---------------------------------------------------------------- 浏览器运行时
