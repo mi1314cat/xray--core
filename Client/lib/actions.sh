@@ -563,7 +563,7 @@ cmd_node_simple() {
 
   # 自己代理自己：本机入口端口就是自己，链上去必然死循环。
   # ★ 本机地址要认全：回环（127.0.0.1/localhost/::1）**以及本机自己的
-  #   LAN IP** —— 实测最容易踩的就是后者：面板给了"局域网设备填 192.0.2.x.x"，
+  #   LAN IP** —— 实测最容易踩的就是后者：面板给了"局域网设备填 192.168.x.x"，
   #   用户在本机上照着填，指向的还是自己。
   xbd_load_ports
   local _self_ip _is_self=0
@@ -2821,7 +2821,7 @@ EOF
 export http_proxy="http://$host:$XBD_PORT_LAN_HTTP"
 export https_proxy="http://$host:$XBD_PORT_LAN_HTTP"
 export all_proxy="socks5://$host:$XBD_PORT_NORMAL"
-export no_proxy="127.0.0.1,localhost,::1,192.0.2.0/16,10.0.0.0/8"
+export no_proxy="127.0.0.1,localhost,::1,192.168.0.0/16,10.0.0.0/8"
 EOF
   chmod 0644 "$yaml" "$links" "$envf"
 
