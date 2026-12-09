@@ -147,6 +147,11 @@ cmd_capabilities() {
     has_client="true"
   fi
   [[ -d "$ROOT/conf" ]] && has_server="true"
+  # remove 的真实前提是 conf/node.sh（删除动作全在它里面）。没有它就报 supported:false，
+  # 不能靠"conf 目录存在"推断 —— RN 实测：能力表说 remove 支持，调用却回
+  # "缺少 conf/node.sh"，这就是**能力表撒谎**，比不支持更糟。
+  local remove_ok="false"
+  [[ -f "$ROOT/conf/node.sh" ]] && remove_ok="true"
   # create 的支持由「conf/mknode.sh 有 argv 前端」决定, 不靠猜:
   # 老版本脚本 (没有 --help) 会 grep 不到, 于是这里如实报 supported:false。
   local create_ok="false" create_protos=""
@@ -160,7 +165,7 @@ cmd_capabilities() {
                        "$ROOT/conf/lib/preset.sh" 2>/dev/null | paste -sd, -)"
     fi
   fi
-  emit "$(python3 - "$role" "$has_client" "$has_server" "$SCHEMA" "$CLIENT_PREFIX" \
+  emit "$(python3 - "$role" "$has_client" "$remove_ok" "$SCHEMA" "$CLIENT_PREFIX" \
                           "$create_ok" "$create_protos" <<'PY'
 import json, sys
 role, hc, hs, schema, cprefix, cok, cprotos = sys.argv[1:8]
@@ -194,7 +199,8 @@ print(json.dumps({
                            if b(cok) else
                            {"supported": False,
                             "reason": "conf/mknode.sh 缺少 argv 前端（旧版本脚本）"}),
-    "server.node.remove": {"supported": b(hs), "since": 1 if b(hs) else None},
+    "server.node.remove": {"supported": b(hs), "since": 1 if b(hs) else None,
+                           "reason": None if b(hs) else "缺少 conf/node.sh（删除入口）"},
     "service.control":    {"supported": True, "since": 1},
   },
   "prefix": {"server": "X_SERVER_NAME", "client": "由 xbd subs.json 的 prefix 提供"},
