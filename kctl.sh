@@ -75,6 +75,13 @@ PY
 
 emit() { if [[ "$JSON" == "1" ]]; then _json_ok "$1" "${2:-}"; else _human "$(_json_ok "$1" "${2:-}")"; fi; }
 
+# 取值型选项的统一守卫。★ 不能写成 `x="${2:-}"; shift 2`：
+# 只剩一个参数时 bash 的 `shift 2` 会**失败且不位移** → while 循环原地打转。
+_need_val() { # <选项> <该选项后还剩几个参数> <值>
+  [[ "${2:-0}" -ge 2 && -n "${3:-}" ]] && return 0
+  JSON=1; _json_fail INVALID_ARGUMENT "$1 需要一个值" "null" 2
+}
+
 # ------------------------------------------------------------------ 路径发现
 _script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -140,10 +147,25 @@ cmd_capabilities() {
     has_client="true"
   fi
   [[ -d "$ROOT/conf" ]] && has_server="true"
-  emit "$(python3 - "$role" "$has_client" "$has_server" "$SCHEMA" "$CLIENT_PREFIX" <<'PY'
+  # create 的支持由「conf/mknode.sh 有 argv 前端」决定, 不靠猜:
+  # 老版本脚本 (没有 --help) 会 grep 不到, 于是这里如实报 supported:false。
+  local create_ok="false" create_protos=""
+  if [[ -f "$ROOT/conf/mknode.sh" ]] && \
+     grep -q -- '--proto' "$ROOT/conf/mknode.sh" 2>/dev/null && \
+     grep -q -- '--json'  "$ROOT/conf/mknode.sh" 2>/dev/null; then
+    create_ok="true"
+    # 协议清单从预置表现取 (单一真相来源, 适配层不留第二份)
+    if [[ -r "$ROOT/conf/lib/preset.sh" ]]; then
+      create_protos="$(bash -c 'source "$1" 2>/dev/null; x_preset_protocols' _ \
+                       "$ROOT/conf/lib/preset.sh" 2>/dev/null | paste -sd, -)"
+    fi
+  fi
+  emit "$(python3 - "$role" "$has_client" "$has_server" "$SCHEMA" "$CLIENT_PREFIX" \
+                          "$create_ok" "$create_protos" <<'PY'
 import json, sys
-role, hc, hs, schema, cprefix = sys.argv[1:6]
+role, hc, hs, schema, cprefix, cok, cprotos = sys.argv[1:8]
 b = lambda s: s == "true"
+protos = [p for p in (cprotos or "").split(",") if p]
 print(json.dumps({
   "schema": int(schema), "role": role, "client_prefix": cprefix,
   "commands": {
@@ -162,8 +184,16 @@ print(json.dumps({
     "client.apply":  {"supported": b(hc), "since": 1 if b(hc) else None},
     "client.check":  {"supported": b(hc), "since": 1 if b(hc) else None},
     "server.nodes":  {"supported": b(hs), "since": 1 if b(hs) else None},
-    "server.node.create": {"supported": False,
-      "reason": "conf/mknode.sh 为纯交互菜单，需上游增加 argv（设计报告 P6）"},
+    # create 由 conf/mknode.sh 的 argv 前端实现：UUID/密码/自签证书/REALITY 密钥对
+    # 全部自动生成；落盘后走 deploy.py 的 kernel_check（xray run -test），失败删片段。
+    "server.node.create": ({"supported": True, "since": 1, "protocols": protos,
+                            "presets": True, "auto": ["uuid", "password",
+                                                      "self_signed_cert",
+                                                      "reality_keypair", "port_conflict_detection"],
+                            "kernel_check": "xray run -test"}
+                           if b(cok) else
+                           {"supported": False,
+                            "reason": "conf/mknode.sh 缺少 argv 前端（旧版本脚本）"}),
     "server.node.remove": {"supported": b(hs), "since": 1 if b(hs) else None},
     "service.control":    {"supported": True, "since": 1},
   },
@@ -432,7 +462,12 @@ PY
 cmd_server_node_remove() {
   local id=""
   while [[ $# -gt 0 ]]; do
-    case "$1" in --id) id="${2:-}"; shift 2 ;; *) JSON=1; _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2 ;; esac
+    case "$1" in
+      # --name 是 --id 的别名：团队真机验收脚本 verify.sh 用的是 --name，
+      # 两个内核叫法不同，这里两个都收（节点 tag 就是 --id）。
+      --id|--name|--tag) id="${2:-}"; shift 2 ;;
+      *) JSON=1; _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2 ;;
+    esac
   done
   [[ -n "$id" ]] || { JSON=1; _json_fail INVALID_ARGUMENT "必须给 --id" "null" 2; }
   local sh="$ROOT/conf/node.sh"
@@ -442,6 +477,371 @@ cmd_server_node_remove() {
   local tail; tail="$(printf '%s' "$out" | tail -3 | tr '\n' ' ' | cut -c1-300)"
   [[ $rc -ne 0 ]] && _json_fail INTERNAL "删除节点失败: $tail" "null" 1
   emit "$(python3 -c 'import json,sys;print(json.dumps({"id":sys.argv[1],"deleted":True,"log_tail":sys.argv[2]},ensure_ascii=False))' "$id" "$tail")" "ok"
+}
+
+# 这次是不是"受管安装"（真在系统里跑 xrayls.service、且它读的就是这个 $ROOT/conf）。
+#
+# 为什么不能拿 "$ROOT/conf" 直接比：`XRAY_BASE=/tmp/xr-verify` 时 $ROOT 会跟着变成
+# /tmp/xr-verify，于是"写入目录 == $ROOT/conf"恒成立 —— 沙箱被误判成真安装，
+# 结果去 restart 生产单元（RN 实测把 ActiveEnterTimestamp 刷了），再因为生产的
+# conf 里没有这个新节点而报"端口未监听"，一次成功被判成失败。
+#
+# 判据（任一成立才算受管，否则一律按沙箱处理、不碰任何服务）：
+#   1. 没有显式覆盖根（XRAY_BASE 未设置）；
+#   2. $ROOT 落在已知的标准安装位置；
+#   3. 单元 ExecStart 的 -confdir 与 $ROOT/conf 是同一目录（自定义安装位置）。
+_kctl_is_managed_install() {
+  [[ -n "${XRAY_BASE:-}" || -n "${KCTL_SANDBOX:-}" ]] && return 1
+  local r; r="$(python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$ROOT" 2>/dev/null || printf '%s' "$ROOT")"
+  case "$r" in
+    /root/catmi/xray|/opt/xray|/usr/local/xray|/opt/xray-core) return 0 ;;
+  esac
+  local uconf=""
+  uconf="$(systemctl show -p ExecStart --value xrayls.service 2>/dev/null \
+           | grep -o -- '-confdir[= ][^ ;"]*' | head -1 | sed 's/^-confdir[= ]//')"
+  [[ -n "$uconf" ]] || return 1
+  [[ "$(python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$uconf" 2>/dev/null || printf '%s' "$uconf")" == "$r/conf" ]]
+}
+
+# 本次是不是写进了 xrayls.service 真正读的目录（保留：给"自定义安装位置"的二次确认）。
+_kctl_written_into_service_conf() { # <data-json>
+  python3 - "$1" "$ROOT" <<'PY'
+import json, os, sys
+raw, root = sys.argv[1], sys.argv[2]
+try:
+    cfg = (json.loads(raw) or {}).get("config") or ""
+except Exception:
+    sys.exit(1)
+if not cfg:
+    sys.exit(1)
+def real(p):
+    try:
+        return os.path.realpath(p)
+    except OSError:
+        return p
+sys.exit(0 if real(os.path.dirname(cfg)) == real(os.path.join(root, "conf")) else 1)
+PY
+}
+
+# 服务单元是否存在。看文件而不是 `systemctl list-unit-files` ——
+# 后者在本机要 7.5 秒 (dbus 探测), 而 create 是会被 PCC 连续调用的命令。
+_kctl_has_unit() { # <unit 名, 如 xrayls.service>
+  local u="${1:-xrayls.service}" d
+  [[ -n "${KCTL_UNIT_DIR:-}" && -f "$KCTL_UNIT_DIR/$u" ]] && return 0
+  for d in /etc/systemd/system /run/systemd/system /lib/systemd/system            /usr/lib/systemd/system /usr/local/lib/systemd/system; do
+    [[ -f "$d/$u" ]] && return 0
+  done
+  return 1
+}
+
+# 端口是否在监听 —— **三态**而非布尔: 0=在听 / 1=确认不在听 / 2=本机测不了。
+#
+# 为什么要三态: 本机 (容器) `ss` 打不开 netlink、`/proc/net/tcp` 又是空的,
+# 任何"要么在听要么失败"的判据都会把成功判成失败 —— 那正是父代理在 RN 沙箱
+# 上遇到的假失败。测不了就说测不了, 不能凭空判死。
+#
+# 判据顺序: /proc/net/{tcp,udp}(|6) 里有没有该端口的 LISTEN
+#           → TCP 就再真连一次 127.0.0.1:port（节点只绑 0.0.0.0 或 127.0.0.1,
+#             两种都能连到）
+#           → 都不成立 = 测不了 (UDP 没有连接探测)。
+_kctl_port_probe() { # <port> <tcp|udp>
+  python3 - "$1" "${2:-tcp}" <<'PY'
+import errno, socket, sys
+port = int(sys.argv[1]); udp = sys.argv[2] == "udp"
+hexp = ":%04X" % port
+def from_proc():
+    seen = False
+    paths = ("/proc/net/udp", "/proc/net/udp6") if udp else ("/proc/net/tcp", "/proc/net/tcp6")
+    for path in paths:
+        try:
+            with open(path) as fh:
+                lines = fh.readlines()
+        except OSError:
+            continue
+        if len(lines) > 1:
+            seen = True
+        for line in lines[1:]:
+            f = line.split()
+            if len(f) > 3 and f[1].endswith(hexp):
+                if udp or f[3] == "0A":          # tcp 的 0A 才是 LISTEN
+                    return 0
+    return None if not seen else 1
+r = from_proc()
+if r is not None:
+    sys.exit(r)
+if udp:
+    sys.exit(2)                                  # UDP 无法用 connect 探测
+s = socket.socket()
+s.settimeout(2.0)
+try:
+    s.connect(("127.0.0.1", port))
+    sys.exit(0)
+except OSError as e:
+    sys.exit(1 if e.errno == errno.ECONNREFUSED else 2)
+finally:
+    s.close()
+PY
+}
+
+# --------------------------------------------------------------- server node create
+# 非交互建节点。**不重写任何生成逻辑**: 只把 argv 翻译成
+# `conf/mknode.sh --json --yes ...` 并把它那一行 JSON 传成契约的形状。
+#
+# 为什么不让 kctl 自己拼配置: 生成的片段是共享 confdir 的一部分, 一个坏片段
+# 会让整机 inbound 全部起不来。生成 → 落盘 → `xray run -test` 这条链只在
+# mknode.sh + deploy.py 里有一份, 复制到适配层必然漂移。
+cmd_server_node_create() {
+  local proto="" port="" domain="" cert="" key="" tag="" preset="" tier=""
+  local dest="" xhttp_mode="" ech="" no_reload=0
+  local timeout="${KCTL_CREATE_TIMEOUT:-180}"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --proto|--protocol) _need_val "$1" "$#" "${2:-}"; proto="$2";  shift 2 ;;
+      --port)             _need_val "$1" "$#" "${2:-}"; port="$2";   shift 2 ;;
+      --domain)           _need_val "$1" "$#" "${2:-}"; domain="$2"; shift 2 ;;
+      --cert)             _need_val "$1" "$#" "${2:-}"; cert="$2";   shift 2 ;;
+      --key)              _need_val "$1" "$#" "${2:-}"; key="$2";    shift 2 ;;
+      --tag)              _need_val "$1" "$#" "${2:-}"; tag="$2";    shift 2 ;;
+      --preset)           _need_val "$1" "$#" "${2:-}"; preset="$2"; shift 2 ;;
+      --tier)             _need_val "$1" "$#" "${2:-}"; tier="$2";   shift 2 ;;
+      --dest|--sni)       _need_val "$1" "$#" "${2:-}"; dest="$2";   shift 2 ;;
+      --xhttp-mode)       _need_val "$1" "$#" "${2:-}"; xhttp_mode="$2"; shift 2 ;;
+      --no-reload)        no_reload=1; shift ;;
+      --ech)              _need_val "$1" "$#" "${2:-}"; ech="$2";    shift 2 ;;
+      --timeout)          _need_val "$1" "$#" "${2:-}"; timeout="$2"; shift 2 ;;
+      --json)             JSON=1; shift ;;
+      *) JSON=1; _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2 ;;
+    esac
+  done
+
+  [[ -n "$proto" ]] || { JSON=1; _json_fail INVALID_ARGUMENT "缺少 --proto" "null" 2; }
+  [[ -n "$port" ]]  || { JSON=1; _json_fail INVALID_ARGUMENT "缺少 --port" "null" 2; }
+  [[ "$port" =~ ^[0-9]+$ ]] || { JSON=1; _json_fail INVALID_ARGUMENT "端口必须是数字: $port" "null" 2; }
+  (( port >= 1 && port <= 65535 )) || \
+    { JSON=1; _json_fail INVALID_ARGUMENT "端口必须在 1-65535: $port" "null" 2; }
+  [[ "$timeout" =~ ^[0-9]+$ ]] && (( timeout >= 1 )) || \
+    { JSON=1; _json_fail INVALID_ARGUMENT "--timeout 必须是正整数: $timeout" "null" 2; }
+  case "${tier:-cdn}" in
+    cdn|nginx) ;;
+    *) JSON=1; _json_fail INVALID_ARGUMENT "--tier 只能是 cdn 或 nginx: $tier" "null" 2 ;;
+  esac
+  [[ -z "$preset" ]] || [[ "$preset" =~ ^[0-9]+$ ]] || \
+    { JSON=1; _json_fail INVALID_ARGUMENT "--preset 必须是数字: $preset" "null" 2; }
+  if [[ -n "$domain" && ! "$domain" =~ ^[A-Za-z0-9.-]+$ ]]; then
+    JSON=1; _json_fail INVALID_ARGUMENT "域名不合法: $domain (只要主机名)" "null" 2
+  fi
+  if [[ -n "$dest" && ! "$dest" =~ ^[A-Za-z0-9.-]+$ ]]; then
+    JSON=1; _json_fail INVALID_ARGUMENT "--dest 不合法: $dest (只要主机名)" "null" 2
+  fi
+  case "${xhttp_mode:-}" in
+    ""|stream-up|packet-up|stream-one|auto) ;;
+    *) JSON=1; _json_fail INVALID_ARGUMENT "--xhttp-mode 只能是 stream-up/packet-up/stream-one/auto" "null" 2 ;;
+  esac
+  case "${ech:-}" in
+    ""|on|off|1|0|yes|no) ;;
+    *) JSON=1; _json_fail INVALID_ARGUMENT "--ech 只能是 on 或 off" "null" 2 ;;
+  esac
+  [[ -z "$tag" ]] || [[ "$tag" =~ ^[A-Za-z0-9._-]+$ ]] || \
+    { JSON=1; _json_fail INVALID_ARGUMENT "tag 不合法: $tag (字母数字 . _ -)" "null" 2; }
+  # --cert/--key 必须成对: 只给一个就悄悄自签, 调用方会以为用了真证书
+  if [[ -n "$cert" && -z "$key" ]] || [[ -n "$key" && -z "$cert" ]]; then
+    JSON=1; _json_fail INVALID_ARGUMENT "--cert 与 --key 必须成对给出" "null" 2
+  fi
+  if [[ -n "$cert" && ! -f "$cert" ]]; then
+    JSON=1; _json_fail INVALID_ARGUMENT "证书不存在: $cert" "null" 2
+  fi
+  if [[ -n "$key" && ! -f "$key" ]]; then
+    JSON=1; _json_fail INVALID_ARGUMENT "私钥不存在: $key" "null" 2
+  fi
+
+  local mk="$ROOT/conf/mknode.sh"
+  [[ -f "$mk" ]] || { JSON=1; _json_fail UNSUPPORTED "缺少 conf/mknode.sh（服务端组件未安装？）" "null" 3; }
+  # 协议白名单**从预置表现取**: 复制一份到适配层, 上游加协议时这里一定忘改。
+  local protos=""
+  if [[ -r "$ROOT/conf/lib/preset.sh" ]]; then
+    protos="$(bash -c 'source "$1" 2>/dev/null; x_preset_protocols' _ \
+              "$ROOT/conf/lib/preset.sh" 2>/dev/null | paste -sd' ' -)"
+  fi
+  if [[ -n "$protos" ]]; then
+    if ! printf '%s\n' $protos | grep -qxF -- "$proto"; then
+      JSON=1; _json_fail UNSUPPORTED "不支持的协议: $proto（可用: $protos）" "null" 3
+    fi
+  fi
+
+  local -a argv=(--json --yes --proto "$proto" --port "$port")
+  [[ -n "$domain" ]] && argv+=(--domain "$domain")
+  [[ -n "$dest"   ]] && argv+=(--dest "$dest")
+  [[ -n "$xhttp_mode" ]] && argv+=(--xhttp-mode "$xhttp_mode")
+  [[ -n "$ech"    ]] && argv+=(--ech "$ech")
+  [[ -n "$cert"   ]] && argv+=(--cert "$cert" --key "$key")
+  [[ -n "$tag"    ]] && argv+=(--tag "$tag")
+  [[ -n "$preset" ]] && argv+=(--preset "$preset")
+  [[ -n "$tier"   ]] && argv+=(--tier "$tier")
+
+  local logf; logf="$(mktemp -t kctl-xray-create.XXXXXX 2>/dev/null)" || logf="/tmp/kctl-xray-create.$$"
+  local out rc
+  # stdin 一律 </dev/null: 交互 read 在管道下会 EOF, 让"其实还在等输入"变成
+  # 一个立刻返回的空间 (mknode 侧已经全部走守卫, 这里是第二道保险)。
+  out="$(cd "$ROOT" && timeout "$timeout" bash "$mk" "${argv[@]}" 2>"$logf" </dev/null)"; rc=$?
+
+  local tail3=""
+  tail3="$(grep -v '^[[:space:]]*$' "$logf" 2>/dev/null | tail -3 | tr '\n' ' ' | cut -c1-400)"
+  rm -f "$logf"
+
+  if [[ $rc -ne 0 ]]; then
+    # 优先用 mknode 自己给的那行 JSON 里的 code/理由 —— 这样"端口冲突(4)"和
+    # "参数写错(2)"不会在适配层被抹平成 INTERNAL, PCC 才有得区分。
+    local parsed
+    parsed="$(printf '%s' "$out" | python3 -c '
+import json, sys
+raw = sys.stdin.read().strip()
+try:
+    d = json.loads(raw)
+except Exception:
+    sys.exit(1)
+if not isinstance(d, dict) or d.get("ok"):
+    sys.exit(1)
+print("%s\t%s" % (d.get("code") or "", (d.get("message") or "").replace("\n", " ")))
+' 2>/dev/null)" || parsed=""
+    local code="" msg="" exitc=1
+    if [[ -n "$parsed" ]]; then
+      code="${parsed%%$'\t'*}"
+      msg="${parsed#*$'\t'}"; msg="${msg# }"
+    fi
+    case "$code" in
+      INVALID_ARGUMENT) exitc=2 ;;
+      UNSUPPORTED)      exitc=3 ;;
+      CONFLICT)         exitc=4 ;;
+      TIMEOUT)          exitc=6 ;;
+      INTERNAL|"")      exitc=1 ;;
+      *)                exitc=1 ;;
+    esac
+    if [[ -z "$code" ]]; then
+      # mknode 没给出可解析的 JSON: 按退出码/超时兜底
+      if [[ $rc -eq 124 ]]; then code=TIMEOUT; exitc=6; msg="建节点超时（${timeout}s）: $tail3"
+      elif [[ $rc -eq 2 ]]; then code=INVALID_ARGUMENT; exitc=2; msg="参数不合法: $tail3"
+      elif [[ $rc -eq 3 ]]; then code=UNSUPPORTED; exitc=3; msg="不支持: $tail3"
+      elif [[ $rc -eq 4 ]]; then code=CONFLICT; exitc=4; msg="冲突: $tail3"
+      else code=INTERNAL; exitc=1; msg="创建失败（mknode 退出码 $rc）: ${tail3:-无输出}"; fi
+    fi
+    [[ -n "$msg" ]] || msg="创建失败（mknode 退出码 $rc）: ${tail3:-无输出}"
+    JSON=1; _json_fail "$code" "$msg" "null" "$exitc"
+  fi
+
+  # 成功也必须复核产物: "退出码 0 但文件不在"是本项目踩过的坑。
+  local data
+  data="$(printf '%s' "$out" | python3 -c '
+import json, os, sys
+raw = sys.stdin.read().strip()
+try:
+    d = json.loads(raw)
+except Exception as e:
+    print("ERR\tmknode 的 stdout 不是单行 JSON: %s" % e); sys.exit(0)
+if not isinstance(d, dict) or not d.get("ok"):
+    print("ERR\tmknode 报了 ok=false: %s" % (d.get("message") if isinstance(d, dict) else raw[:200]))
+    sys.exit(0)
+dd = d.get("data") or {}
+cfg = dd.get("config") or ""
+node = dd.get("node") or ""
+port = dd.get("port")
+if not cfg or not os.path.isfile(cfg):
+    print("ERR\tconfig 不存在: %s" % cfg); sys.exit(0)
+if not node:
+    print("ERR\tmknode 没给出节点 tag"); sys.exit(0)
+if port is None:
+    print("ERR\tmknode 没给出端口"); sys.exit(0)
+print("OK\t" + json.dumps({"kernel": "xray", "node": node,
+                           "protocol": dd.get("protocol") or "",
+                           "port": int(port),
+                           "config": os.path.abspath(cfg)}, ensure_ascii=False))
+' 2>/dev/null)" || data=""
+  case "$data" in
+    OK$'\t'*)
+      local _port _proto _kind="tcp"
+      _port="$(printf '%s' "${data#OK$'\t'}" | python3 -c 'import json,sys;print(json.load(sys.stdin)["port"])')"
+      _proto="$(printf '%s' "${data#OK$'\t'}" | python3 -c 'import json,sys;print(json.load(sys.stdin)["protocol"])')"
+      case "$_proto" in hysteria2|tuic) _kind="udp" ;; esac
+      # ---- 让内核真的加载它 ----
+      #
+      # ★ 为什么 create 必须带这一步: 片段落盘 ≠ 节点在跑。项目自己的收尾
+      #   (菜单 8 → 2) 是 `conf/verify.sh` 的 restart_xrayls: 重启 + 逐个核对
+      #   端口绑上。这里复用**同一个入口**, 不在适配层另写一套 systemctl 逻辑。
+      #   团队验收脚本 verify.sh 也是靠"端口在监听"判成功, 所以这一步不能省。
+      #   批量建多个节点时用 --no-reload, 最后统一 service restart 一次。
+      #
+      # ★★ 只在"**真安装**"上动服务: 单元存在 **且 处于 active** **且** 本次写进去的
+      #    就是该服务真正读的目录 ($ROOT/conf)。三者缺一 → 一律不 restart、不做
+      #    端口监听断言, 以 `xray run -test` 的结果为准, 并在 data 里如实写
+      #    "service":"not-managed"。
+      #    为什么(父代理在 RN 沙箱上实测到的假失败): 沙箱 `XRAY_BASE=/tmp/...` 时
+      #    写的是 /tmp/.../conf, 而当时我们照样重启了生产的 xrayls 单元, 重启后
+      #    服务读的是 /root/catmi/xray/conf —— 那里根本没有这个新节点, 于是
+      #    "端口没在听"把一次成功创建判成 INTERNAL。那是**假失败**, 与"不做假成功"
+      #    是同一个问题的反面。
+      local _service="not-managed"
+      if (( no_reload )); then
+        echo "[提示] --no-reload: 节点已写入但未加载, 生效需 kctl.sh service restart" >&2
+      elif ! _kctl_has_unit "xrayls.service"; then
+        # 没有 systemd 单元 (容器/CI/纯沙箱) → 不去重建内核进程。项目自己的
+        # verify.sh 在"无单元"时用 nohup 兜底拉起 —— 那是给面板/交互用的;
+        # 适配层静默 spawn 内核会把"我建了个节点"变成"我改了整机运行态"。
+        echo "[警告] 本机没有 xrayls.service: 不重启任何服务, 以 xray run -test 的结果为准" >&2
+      elif [[ "$(systemctl is-active xrayls 2>/dev/null | tr -d '[:space:]')" != "active" ]]; then
+        # 单元在但没跑 (维护中/被手动停掉) → 不替操作员把它拉起来。
+        echo "[警告] xrayls.service 未处于 active: 不重启任何服务, 以 xray run -test 的结果为准" >&2
+      elif ! _kctl_is_managed_install; then
+        # ★ 沙箱判据: 显式指定了根（XRAY_BASE=/tmp/...）或 $ROOT 不是标准安装位置。
+        #   这时重启服务既不会加载这个节点, 又会中断生产节点 —— 纯副作用。
+        echo "[警告] 本次不是受管安装（$ROOT）, 判定为沙箱:" >&2
+        echo "        不重启任何服务, 以 xray run -test 的结果为准" >&2
+      else
+        local vsh="$ROOT/conf/verify.sh" rout rrc
+        if [[ ! -f "$vsh" ]]; then
+          echo "[警告] 没有 conf/verify.sh, 跳过加载 (片段已写入)" >&2
+        else
+          # ★ 落文件而不是 $(...) 捕获: verify.sh 在"无单元"时会 nohup 拉起内核,
+          #   后台子进程会继承命令替换的管道 → 父进程一直等管道关闭 (实测挂死)。
+          local rlog; rlog="$(mktemp -t kctl-reload.XXXXXX 2>/dev/null)" || rlog=""
+          if [[ -n "$rlog" ]]; then
+            ( cd "$ROOT" && timeout 90 bash "$vsh" restart >"$rlog" 2>&1 </dev/null ); rrc=$?
+            rout="$(tail -20 "$rlog" 2>/dev/null)"; rm -f "$rlog"
+          else
+            ( cd "$ROOT" && timeout 90 bash "$vsh" restart >/dev/null 2>&1 </dev/null ); rrc=$?
+            rout=""
+          fi
+          if [[ $rrc -ne 0 ]]; then
+            JSON=1
+            _json_fail INTERNAL "节点已写入但重载失败: $(printf '%s' "$rout" | tail -2 | tr '\n' ' ')" "null" 1
+          fi
+          # 真安装: 重载后核对"这个端口真的在听" —— restart_xrayls 只对整体告警,
+          # 不针对本次要的端口。验收脚本 verify.sh 也正是这么判的。
+          local _w=2 _i
+          for _i in $(seq 1 20); do
+            _kctl_port_probe "$_port" "$_kind"; _w=$?
+            (( _w == 0 )) && break
+            (( _w == 1 )) && { sleep 0.5; continue; }
+            break                       # 2 = 本机测不了, 再等也没用
+          done
+          if (( _w == 1 )); then
+            JSON=1
+            _json_fail INTERNAL "节点已写入且服务重启成功, 但端口 $_port/$_kind 未监听（内核可能拒绝了这个片段）" "null" 1
+          fi
+          if (( _w == 2 )); then
+            echo "[警告] 本机测不了端口 $_port/$_kind 的监听状态 (无 netlink / 无 /proc/net), 以 xray run -test + 服务重启结果为准" >&2
+          fi
+          _service="restarted"
+        fi
+      fi
+      emit "$(printf '%s' "${data#OK$'\t'}" | python3 -c '
+import json, sys
+d = json.load(sys.stdin); d["service"] = sys.argv[1]
+print(json.dumps(d, ensure_ascii=False))' "$_service")" "created" ;;
+    *)
+      local why="$data"
+      [[ "$why" == ERR$'\t'* ]] && why="${why#ERR$'\t'}"
+      JSON=1
+      _json_fail INTERNAL "创建结果复核失败: ${why:-无输出}${tail3:+ | $tail3}" "null" 1 ;;
+  esac
 }
 
 cmd_service() {
@@ -492,7 +892,7 @@ case "$CMD" in
         act="${1:-}"; shift || true
         case "$act" in
           remove) cmd_server_node_remove "$@" ;;
-          create) JSON=1; _json_fail UNSUPPORTED "server node create 需要上游把 conf/mknode.sh 参数化（见设计报告 P6）" "null" 3 ;;
+          create) cmd_server_node_create "$@" ;;
           *) JSON=1; _json_fail UNSUPPORTED "server node ${act:-?} 未实现" "null" 3 ;;
         esac ;;
       *) JSON=1; _json_fail UNSUPPORTED "server ${sub:-?} 未实现" "null" 3 ;;

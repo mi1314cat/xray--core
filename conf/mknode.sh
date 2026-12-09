@@ -46,6 +46,52 @@ _mk_xray_bin() {
     return 1
 }
 
+# ============================================================ REALITY 密钥对
+#
+# ★ 为什么改成自动生成 (PCC「非交互建节点」的硬要求):
+#   原来 mk_run 在这一步要用户把 `xray x25519` 的两行输出**手抄**进终端
+#   (旧 :883-886)。手抄一个字符就是"配置校验通过、握手永远失败"的节点 ——
+#   而屏幕上一切正常。内核自己就在手边, 没理由让人抄。
+#   实现照 batch.sh:875-905 (含 26.x 把公钥打成 "Password (PublicKey):" 的兼容)。
+#
+# 取值顺序:
+#   1) 调用方显式给 (--reality-key/--reality-pub → MK_ARG_RKEY/MK_ARG_RPUB,
+#      或 MK_REALITY_PRIVATE_KEY/PUBLIC_KEY, 或 batch 用的 X_BATCH_REALITY_*)
+#   2) 只给私钥 → 用 `x25519 -i <私钥>` 推公钥 (deploy.py 也是这么干的)
+#   3) 内核现生成一对
+#   4) 都拿不到 → 返回 1, 由调用点决定是"回退手抄"(交互) 还是报错(非交互)
+_mk_reality_pubkey() { # <私钥> -> 公钥
+    local pk="${1:-}" _xb
+    [[ -n "$pk" ]] || return 1
+    _xb=$(_mk_xray_bin) || return 1
+    "$_xb" x25519 -i "$pk" 2>/dev/null \
+        | awk -F': *' '/^(Password|Public ?[Kk]ey)/{print $2; exit}'
+}
+
+_mk_reality_keypair() { # -> stdout "私钥<TAB>公钥"
+    local pk pb _xb _kp
+    pk="${MK_ARG_RKEY:-${MK_REALITY_PRIVATE_KEY:-${X_BATCH_REALITY_PRIVATE_KEY:-}}}"
+    pb="${MK_ARG_RPUB:-${MK_REALITY_PUBLIC_KEY:-${X_BATCH_REALITY_PUBLIC_KEY:-}}}"
+    # 私钥既可以是一段密钥, 也可以是一个文件路径 (交互提示一直是这么写的)
+    [[ -n "$pk" && -f "$pk" ]] && pk=$(tr -d '\r\n' < "$pk")
+    [[ -n "$pb" && -f "$pb" ]] && pb=$(tr -d '\r\n' < "$pb")
+    if [[ -n "$pk" && -z "$pb" ]]; then
+        pb=$(_mk_reality_pubkey "$pk") || pb=""
+    fi
+    if [[ -n "$pk" && -n "$pb" ]]; then
+        printf '%s\t%s' "$pk" "$pb"; return 0
+    fi
+    _xb=$(_mk_xray_bin) || return 1
+    _kp=$("$_xb" x25519 2>/dev/null || true)
+    # 不用 `| head -1`: 管道里 head 会让产出方吃 SIGPIPE
+    pk=$(printf '%s\n' "$_kp" | awk -F': *' '/^Private ?[Kk]ey:/{print $2; exit}')
+    pb=$(printf '%s\n' "$_kp" | awk -F': *' '/^(Password|Public ?[Kk]ey)/{print $2; exit}')
+    # 只收 base64url 且长度够的 —— 免得把 "not supported" 之类的提示当密钥
+    [[ "$pk" =~ ^[A-Za-z0-9_-]{40,}$ ]] || return 1
+    [[ "$pb" =~ ^[A-Za-z0-9_-]{40,}$ ]] || return 1
+    printf '%s\t%s' "$pk" "$pb"
+}
+
 _mk_source() {
     local name="$1" f
     if [[ -r "$_MK_DIR/lib/$name" ]]; then
@@ -87,11 +133,24 @@ _mk_env_dest() {
 }
 
 _mk_reality_dest() {
-    local d="${MK_REALITY_DEST:-${MK_REALITY_SNI:-${X_BATCH_REALITY_SNI:-}}}"
+    # 优先级: --dest/--sni > --domain (调用方显式给的) > MK_REALITY_* > 本机
+    # dest_server > domains.sh > 交互问。argv 永远优先于环境与探测结果。
+    local d="${MK_ARG_DEST:-${MK_REALITY_DEST:-${MK_REALITY_SNI:-${X_BATCH_REALITY_SNI:-}}}}"
     d="${d#https://}"; d="${d#http://}"; d="${d%%:*}"
+    if [[ -z "$d" && -n "${MK_ARG_DOMAIN:-}" ]]; then
+        d="${MK_ARG_DOMAIN#https://}"; d="${d#http://}"; d="${d%%:*}"
+    fi
     [[ -z "$d" ]] && d=$(_mk_env_dest 2>/dev/null || true)
 
-    if [[ -z "$d" && "${X_DOMAINS_SH_SKIP:-0}" != "1" ]]; then
+    # 非交互**不跑 domains.sh**: 它会 curl 一个远程脚本并最多跑 180 秒。
+    # 调用方 (PCC) 有超时预算, 而"建一个节点卡两分钟然后超时"比"明确要求
+    # 给 --dest"更难排查。要跑就显式 MK_ALLOW_DOMAINS_SH=1。
+    local _allow_domains_sh=1
+    if (( MK_NI )) && [[ "${MK_ALLOW_DOMAINS_SH:-0}" != "1" ]]; then
+        _allow_domains_sh=0
+    fi
+
+    if [[ -z "$d" && "$_allow_domains_sh" == "1" && "${X_DOMAINS_SH_SKIP:-0}" != "1" ]]; then
         _y "  正在检测/更新 REALITY 伪装域名 (domains.sh —— 与菜单 7 的 Reality.sh 同一套)..."
         local _url _tmp
         _url="${X_DOMAINS_SH_URL:-https://github.com/mi1314cat/One-click-script/raw/refs/heads/main/domains.sh}"
@@ -107,10 +166,12 @@ _mk_reality_dest() {
     fi
 
     if [[ -z "$d" ]]; then
-        if [[ "${X_BATCH:-0}" == "1" || ! -t 0 ]]; then
-            _e "  REALITY 需要伪装域名 (dest/sni), 但 domains.sh 与 install_info.env 都没给出。"
+        if [[ "${X_BATCH:-0}" == "1" || ! -t 0 ]] || (( MK_NI )); then
+            _e "  REALITY 需要伪装域名 (dest/sni), 但 --dest/--domain、MK_REALITY_DEST、"
+            _e "  domains.sh 与 install_info.env 都没给出。"
             _o "    非交互模式不会替你编一个 —— 空 target 会让整机节点起不来。"
-            _o "    给法: MK_REALITY_DEST=www.cloudflare.com 再跑一次。"
+            _o "    给法: --dest www.cloudflare.com (或 --domain <域名>)。"
+            mk_err "REALITY 需要伪装域名: 给 --dest 或 --domain (空 target 会让整机节点起不来)"
             return 1
         fi
         _y "  REALITY 需要一个伪装域名 (回源/SNI 目标, 必须是真的在跑的 TLS 站点):"
@@ -152,6 +213,14 @@ MK_CERT_FILE=""; MK_CERT_KEY=""; MK_CERT_DOMAIN=""; MK_CERT_TRUSTED=""
 
 _mk_ask_cert_scheme() {
     MK_CERT_FILE=""; MK_CERT_KEY=""; MK_CERT_DOMAIN=""; MK_CERT_TRUSTED=""
+
+    # 非交互守卫: --cert/--key 显式给就用, 只给 --domain 就按它自签, 什么都不给
+    # 就按本机 dest_server / 随机大站名自签 —— 全程不问。
+    # ★ 必须放在 XRAY_NODE_CERT 分支**之前**: argv 是调用方这一次的明确意图,
+    #   优先级高于环境里遗留的变量。
+    if (( MK_NI )); then
+        mk_ni_cert; return $?
+    fi
 
     # 环境变量直给 (脚本化 / 复用已有证书)
     if [[ -n "${XRAY_NODE_CERT:-}" ]]; then
@@ -357,7 +426,533 @@ XRAY_BASE="${XRAY_BASE:-/root/catmi/xray}"
 CONF_DIR="${XRAY_CONF_DIR:-${CONF_DIR:-$XRAY_BASE/conf}}"
 SHARE_DIR="${XRAY_SHARE_DIR:-${SHARE_DIR:-$XRAY_BASE/out/share}}"
 
+# ====================================================== 非交互 (argv) 前端
+#
+# PCC「server node create」走的入口。设计口径见
+# handoff/design-2026-12-09/kernel-noninteractive.md §2, 三条纪律:
+#
+#   ① argv 只是**语法糖**: 解析结果全落到 MK_ARG_* 全局变量, 再由每个
+#      mk_ask_* 顶部的守卫直接返回 —— 问句本身一行不动;
+#   ② 没有 argv 时 (菜单 13 / 直接 `bash conf/mknode.sh`) 所有 MK_ARG_* 保持
+#      空串, 守卫全部不命中, 交互路径与改动前**逐字节一致**;
+#   ③ 失败原因写进 MK_ERR_MSG, 退出码用项目既有口径
+#      (0 OK / 2 参数 / 3 不支持 / 4 冲突 / 6 超时 / 1 内部)。
+#      --json 时 stdout 只留一行 JSON (见文件尾 mk_emit_json), 人类进度全走 stderr。
+#
+# ★ 为什么退出码要自己带: 调用方 (kctl.sh → PCC) 按它映射
+#   INVALID_ARGUMENT / UNSUPPORTED / CONFLICT / INTERNAL / TIMEOUT,
+#   把"端口被占"和"参数写错"都压成 1 会让调用方只能猜。
+MK_NI=0                  # 1 = 非交互 (有 argv)
+MK_JSON=0                # 1 = stdout 只留单行 JSON
+MK_YES=0                 # 1 = 可退让项自动取默认 (非交互下等同于常开)
+MK_ARG_PROTO=""; MK_ARG_PRESET=""; MK_ARG_PORT=""; MK_ARG_TIER=""
+MK_ARG_DOMAIN=""; MK_ARG_CERT=""; MK_ARG_KEY=""; MK_ARG_TAG=""
+MK_ARG_DEST=""; MK_ARG_XHTTP_MODE=""; MK_ARG_ECH=""
+MK_ARG_UUID=""; MK_ARG_PASSWORD=""; MK_ARG_METHOD=""; MK_ARG_USER=""
+MK_ARG_RKEY=""; MK_ARG_RPUB=""
+MK_ERR_MSG=""
+
+# 结果 (成功时由 mk_run 末尾填, --json 前端读)
+MK_OUT_TAG=""; MK_OUT_PROTO=""; MK_OUT_PORT=""; MK_OUT_CONFIG=""
+MK_OUT_SHARE=""; MK_OUT_VERIFIED=0
+
+# ★ 失败理由的**跨子 shell** 通道。
+#   mk_ask_* 都是 `x=$(mk_ask_x)` 这样调的, 命令替换是子 shell —— 在子 shell 里
+#   设的 MK_ERR_MSG 到父进程就没了 (实测: 端口冲突时调用方只看到一句
+#   "创建失败 (exit 4)", 真正的原因"片段 x-vless01 已用这个端口"被吃掉)。
+#   所以理由同时落一个临时文件, 父 shell 用 mk_err_sync 取回。
+MK_ERR_FILE="${TMPDIR:-/tmp}/.mknode-err.$$"
+: > "$MK_ERR_FILE" 2>/dev/null || MK_ERR_FILE=""
+mk_err() {
+    MK_ERR_MSG="$1"
+    [[ -n "$MK_ERR_FILE" ]] && printf '%s' "$1" > "$MK_ERR_FILE" 2>/dev/null
+    return 0
+}
+mk_err_sync() { # <rc>: 把子 shell 写下的理由搬回 MK_ERR_MSG, 返回同一个 rc
+    local rc="$1"
+    if [[ -z "$MK_ERR_MSG" && -n "$MK_ERR_FILE" && -s "$MK_ERR_FILE" ]]; then
+        MK_ERR_MSG=$(head -c 500 "$MK_ERR_FILE" 2>/dev/null | tr '\n' ' ')
+    fi
+    return "$rc"
+}
+
+mk_arg_usage() {
+    cat >&2 <<'USAGE'
+用法: conf/mknode.sh [选项]
+
+  无参数 = 原来的交互式向导 (菜单 13 就是这么调用的, 行为不变)。
+
+非交互 (PCC / 脚本):
+  --proto <id>      必填。vless / vmess / trojan / shadowsocks / hysteria2 / socks / http
+  --preset <N>      预置序号, 默认 1 (vless:1 = 裸 TCP + REALITY + Vision + 后量子)
+  --port <N>        监听端口 1-65535 (被占用 → 退出码 4)
+  --tier cdn|nginx  接入方式, 默认 cdn (cdn = 0.0.0.0, nginx = 127.0.0.1)
+  --domain <D>      TLS 档的域名; 没给证书就按这个域名自签
+  --cert <F> / --key <F>  真证书 (可选)。缺证书/缺私钥 → 自签 (x_cert_selfgen)
+  --tag <T>         节点 tag (默认 x-<协议><两位编号>-<安全>[-CDN]); 已存在 → 退出码 4
+  --dest <D>        REALITY 伪装目标 (sniff: 不给则取 --domain / dest_server / domains.sh)
+  --xhttp-mode      stream-up|packet-up|stream-one|auto (默认 reality→stream-up, 其余 auto)
+  --ech on|off      ECH, 默认 off (预置自带 ech 时强制 on)
+  --reality-key/--reality-pub   显式给 REALITY 密钥对 (默认自动生成)
+  --uuid/--password/--method    显式给凭据 (默认自动生成)
+  --yes             可退让项自动继续 (非交互下默认就是 1)
+  --json            stdout 只打一行 JSON (进度走 stderr)
+  -h, --help        本帮助
+
+自动生成 (不需要调用方填): UUID / 密码 / 自签证书 / 空闲端口 / REALITY 密钥对。
+落盘后一律走 deploy.py 的 kernel_check (`xray run -test`), 失败删片段。
+USAGE
+}
+
+_ni_need_value() { # <选项名> <参数个数> <值>
+    [[ "${2:-0}" -ge 2 && -n "${3:-}" ]] && return 0
+    _e "  $1 需要一个值"
+    MK_ERR_MSG="$1 需要一个值"
+    return 2
+}
+
+mk_parse_args() {
+    MK_NI=1
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --json)          MK_JSON=1 ;;
+            --yes|-y)        MK_YES=1 ;;
+            --proto|--protocol)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_PROTO="$2"; shift ;;
+            --preset)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_PRESET="$2"; shift ;;
+            --port)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_PORT="$2"; shift ;;
+            --tier)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_TIER="$2"; shift ;;
+            --domain)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_DOMAIN="$2"; shift ;;
+            --cert)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_CERT="$2"; shift ;;
+            --key)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_KEY="$2"; shift ;;
+            --tag)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_TAG="$2"; shift ;;
+            --dest|--sni|--reality-dest)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_DEST="$2"; shift ;;
+            --xhttp-mode)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_XHTTP_MODE="$2"; shift ;;
+            --ech)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_ECH="$2"; shift ;;
+            --reality-key|--private-key)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_RKEY="$2"; shift ;;
+            --reality-pub|--public-key)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_RPUB="$2"; shift ;;
+            --uuid)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_UUID="$2"; shift ;;
+            --password)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_PASSWORD="$2"; shift ;;
+            --method)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_METHOD="$2"; shift ;;
+            --user|--username)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_USER="$2"; shift ;;
+            *)
+                _e "  未知参数: $1"
+                _o "    见 conf/mknode.sh --help"
+                MK_ERR_MSG="未知参数: $1"
+                return 2 ;;
+        esac
+        shift
+    done
+
+    # 非交互下 --yes 等同常开: 这里**不能**留下任何 read, 否则 stdin 是管道时
+    # read 立刻 EOF, 提示语句吃掉第一行输入 (这个坑在 MK_REALITY_DEST 上已经踩过)。
+    MK_YES=1
+
+    # ---- argv 自身的静态校验 (在 sourced 预置表之前能做的那部分) ----
+    if [[ -n "$MK_ARG_PORT" ]]; then
+        [[ "$MK_ARG_PORT" =~ ^[0-9]+$ ]] && \
+            (( MK_ARG_PORT >= 1 && MK_ARG_PORT <= 65535 )) || {
+            _e "  端口不合法: $MK_ARG_PORT (1-65535)"
+            MK_ERR_MSG="端口不合法: $MK_ARG_PORT (1-65535)"
+            return 2; }
+    fi
+    case "${MK_ARG_TIER:-cdn}" in
+        cdn|nginx) ;;
+        *) _e "  --tier 只能是 cdn 或 nginx: $MK_ARG_TIER"
+           MK_ERR_MSG="--tier 只能是 cdn 或 nginx: $MK_ARG_TIER"; return 2 ;;
+    esac
+    if [[ -n "$MK_ARG_DOMAIN" && ! "$MK_ARG_DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]]; then
+        _e "  域名不合法: $MK_ARG_DOMAIN (只要主机名, 不要端口/路径)"
+        MK_ERR_MSG="域名不合法: $MK_ARG_DOMAIN (只要主机名, 不要端口/路径)"
+        return 2
+    fi
+    # --cert / --key 必须成对出现, 且文件必须真的在 —— 少了就悄悄自签,
+    # 调用方会以为用了真证书 (而节点在 CDN 回源上必然失败)。
+    if [[ -n "$MK_ARG_CERT" && -z "$MK_ARG_KEY" ]]; then
+        _e "  给了 --cert 就必须给 --key"
+        MK_ERR_MSG="--cert 与 --key 必须成对给出 (缺私钥不会自动改自签)"; return 2
+    fi
+    if [[ -n "$MK_ARG_KEY" && -z "$MK_ARG_CERT" ]]; then
+        _e "  给了 --key 就必须给 --cert"
+        MK_ERR_MSG="--cert 与 --key 必须成对给出"; return 2
+    fi
+    if [[ -n "$MK_ARG_CERT" && ! -f "$MK_ARG_CERT" ]]; then
+        _e "  证书不存在: $MK_ARG_CERT"
+        MK_ERR_MSG="证书不存在: $MK_ARG_CERT"; return 2
+    fi
+    if [[ -n "$MK_ARG_KEY" && ! -f "$MK_ARG_KEY" ]]; then
+        _e "  私钥不存在: $MK_ARG_KEY"
+        MK_ERR_MSG="私钥不存在: $MK_ARG_KEY"; return 2
+    fi
+    if [[ -n "$MK_ARG_TAG" ]]; then
+        if [[ ! "$MK_ARG_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            _e "  tag 不合法: $MK_ARG_TAG (只允许字母数字 . _ -)"
+            MK_ERR_MSG="tag 不合法: $MK_ARG_TAG (只允许字母数字 . _ -)"; return 2
+        fi
+        # conf/00-*.json 是公共段 (日志/出站), nodes.py 与内核都特殊对待 ——
+        # 取这个前缀等于建出一个"列表里看不见"的节点。
+        if [[ "$MK_ARG_TAG" == 00-* ]]; then
+            _e "  tag 不能以 00- 开头 (那是公共段的命名空间): $MK_ARG_TAG"
+            MK_ERR_MSG="tag 不能以 00- 开头 (公共段命名空间): $MK_ARG_TAG"; return 2
+        fi
+    fi
+    if [[ -n "$MK_ARG_PRESET" && ! "$MK_ARG_PRESET" =~ ^[0-9]+$ ]]; then
+        _e "  --preset 必须是数字: $MK_ARG_PRESET"
+        MK_ERR_MSG="--preset 必须是数字: $MK_ARG_PRESET"; return 2
+    fi
+    case "${MK_ARG_XHTTP_MODE:-}" in
+        ""|stream-up|packet-up|stream-one|auto) ;;
+        *) _e "  --xhttp-mode 取值非法: $MK_ARG_XHTTP_MODE"
+           MK_ERR_MSG="--xhttp-mode 只能是 stream-up/packet-up/stream-one/auto"; return 2 ;;
+    esac
+    case "${MK_ARG_ECH:-}" in
+        ""|on|off|1|0|yes|no) ;;
+        *) _e "  --ech 取值非法: $MK_ARG_ECH (on|off)"
+           MK_ERR_MSG="--ech 只能是 on 或 off"; return 2 ;;
+    esac
+    return 0
+}
+
+# 依赖预置表的校验 (mk_run 里 source 了 preset.sh 之后才调, 保证单一真相来源)
+mk_ni_validate() {
+    local avail
+    if [[ -n "$MK_ARG_PROTO" ]]; then
+        if ! x_preset_protocols | grep -qxF -- "$MK_ARG_PROTO"; then
+            avail=$(x_preset_protocols | paste -sd' ' -)
+            _e "  不支持的协议: $MK_ARG_PROTO"
+            _o "    可用: $avail"
+            MK_ERR_MSG="不支持的协议: $MK_ARG_PROTO (可用: $avail)"
+            return 3
+        fi
+    else
+        _e "  缺少 --proto"
+        _o "    可用: $(x_preset_protocols | paste -sd' ' -)"
+        MK_ERR_MSG="缺少 --proto"
+        return 2
+    fi
+    if [[ -n "$MK_ARG_PRESET" ]]; then
+        local n; n=$(x_preset_count "$MK_ARG_PROTO")
+        if (( n <= 0 )); then
+            MK_ERR_MSG="协议 $MK_ARG_PROTO 没有预置"; return 3
+        fi
+        if (( MK_ARG_PRESET < 1 || MK_ARG_PRESET > n )); then
+            _e "  --preset 超出范围: $MK_ARG_PRESET ($MK_ARG_PROTO 只有 1-$n)"
+            MK_ERR_MSG="--preset 超出范围: $MK_ARG_PRESET ($MK_ARG_PROTO 只有 1-$n)"
+            return 2
+        fi
+    fi
+    # 同 tag 已经建过 = 冲突。这一步放在最前, 免得把证书/密钥白生成一遍
+    # 再失败 (mk_ask_* 之后才发现就更糟: 用户以为建好了)。
+    if [[ -n "$MK_ARG_TAG" && -e "$CONF_DIR/$MK_ARG_TAG.json" ]]; then
+        _e "  节点已存在: $CONF_DIR/$MK_ARG_TAG.json"
+        MK_ERR_MSG="节点 $MK_ARG_TAG 已存在: $CONF_DIR/$MK_ARG_TAG.json"
+        return 4
+    fi
+    return 0
+}
+
+# 非交互取预置: 与 x_preset_ask 的返回值同构 (5 行: 传输/加密/显示名/说明/增强)
+mk_ni_preset() {
+    local p="$1" i="$2" tr sec disp desc enh
+    tr=$(x_preset_field "$p" "$i" 2)
+    sec=$(x_preset_field "$p" "$i" 3)
+    disp=$(x_preset_field "$p" "$i" 4)
+    desc=$(x_preset_field "$p" "$i" 5)
+    enh=$(x_preset_field "$p" "$i" 6); enh="${enh:-none}"
+    if [[ -z "$tr" || -z "$sec" ]]; then
+        mk_err "预置 $p:$i 不存在"; return 2
+    fi
+    if declare -F _preset_security_allows >/dev/null 2>&1 && \
+       ! _preset_security_allows "$sec" "$tr"; then
+        _e "  预置表组合非法: $p:$i ($sec + $tr)"
+        mk_err "预置 $p:$i 组合非法 ($sec 不支持 $tr)"; return 3
+    fi
+    printf '%s\n%s\n%s\n%s\n%s\n' "$tr" "$sec" "$disp" "$desc" "$enh"
+}
+
+# 非交互取证书: --cert/--key 显式给就用; 否则自签 (x_cert_selfgen)。
+# ★ 证书/私钥路径无效时**不退到自签**: 调用方明确要了真证书, 悄悄换自签
+#   等于把"CDN 回源必失败"的节点当成功交付。
+# 私钥与证书是否配对。★ 必须验: deploy.py 与内核 run -test 都**不**校验
+# 这一对 (证书当私钥传入也能写出片段并通过 -test), 表现是"节点建好了、
+# 服务在跑、握手永远失败"。比对两者的公钥, EC/RSA 都适用。
+_mk_cert_key_match() { # <crt> <key>
+    local a b
+    a=$(openssl x509 -in "$1" -pubkey -noout 2>/dev/null)
+    [[ -n "$a" ]] || return 1
+    b=$(openssl pkey -in "$2" -pubout 2>/dev/null)
+    [[ -n "$b" ]] || return 1
+    [[ "$a" == "$b" ]]
+}
+
+mk_ni_cert() {
+    MK_CERT_FILE=""; MK_CERT_KEY=""; MK_CERT_DOMAIN=""; MK_CERT_TRUSTED=""
+    local cf="$MK_ARG_CERT" kf="$MK_ARG_KEY" d="$MK_ARG_DOMAIN" pair
+    if [[ -n "$cf" ]]; then
+        [[ -f "$cf" ]] || { MK_ERR_MSG="证书不存在: $cf"; return 2; }
+        [[ -n "$kf" ]] || kf=$(x_cert_key_for "$cf" 2>/dev/null) || kf=""
+        if [[ -z "$kf" || ! -f "$kf" ]]; then
+            _e "  找不到 $cf 的私钥 (用 --key 指定)"
+            MK_ERR_MSG="找不到证书 $cf 的私钥 (用 --key 指定)"; return 2
+        fi
+        if ! x_cert_not_expired "$cf"; then
+            _e "  证书已过期: $cf"
+            MK_ERR_MSG="证书已过期: $cf"; return 2
+        fi
+        if ! _mk_cert_key_match "$cf" "$kf"; then
+            _e "  私钥与证书不配对: $kf -> $cf"
+            _o "    (deploy.py 与 xray run -test 都不校验这一对, 只有真握手会失败)"
+            MK_ERR_MSG="私钥与证书不配对: $kf -> $cf"; return 2
+        fi
+        MK_CERT_FILE="$cf"; MK_CERT_KEY="$kf"
+        MK_CERT_DOMAIN=$(x_cert_domain "$cf" 2>/dev/null)
+        [[ -n "$MK_CERT_DOMAIN" ]] || MK_CERT_DOMAIN="$d"
+        [[ -n "$MK_CERT_DOMAIN" ]] || MK_CERT_DOMAIN="$(basename "${cf%.*}")"
+        x_cert_trusted "$cf" && MK_CERT_TRUSTED="yes" || MK_CERT_TRUSTED="no"
+        _g "  证书 (--cert/--key): $MK_CERT_DOMAIN ($MK_CERT_FILE)"
+        return 0
+    fi
+    if [[ -z "$d" ]]; then
+        declare -F x_cert_camo_domain >/dev/null 2>&1 && d=$(x_cert_camo_domain 2>/dev/null)
+    fi
+    if [[ -z "$d" ]]; then
+        _e "  没有域名, 也算不出自签证书的伪装域名"
+        MK_ERR_MSG="没有域名 (给 --domain) 且算不出自签伪装域名"; return 2
+    fi
+    pair=$(x_cert_selfgen "$d") || {
+        _e "  自签证书生成失败 (openssl 在不在?)"
+        MK_ERR_MSG="自签证书生成失败 (openssl 在不在?)"; return 1; }
+    MK_CERT_FILE="${pair%%$'\t'*}"
+    MK_CERT_KEY="${pair#*$'\t'}"
+    MK_CERT_DOMAIN="$d"
+    MK_CERT_TRUSTED="no"
+    _g "  自签证书 (自动生成): $MK_CERT_FILE"
+    _o "    客户端需要 pin (pinnedPeerCertSha256) 才能连 —— 已写进产物"
+    return 0
+}
+
+# 端口占用判定 (非交互)。比 x_port_taken 多两条硬证据:
+#   ① 现有片段里写过的端口 (服务没在跑也算占用 —— 两个片段撞端口 = 内核起不来);
+#   ② 真 bind 一次。★ 这条是必须的: 本容器里 ss 报 "Cannot open netlink socket",
+#      x_port_in_use 于是永远返回"空闲", 端口冲突会被当成成功建出来。
+# 输出一行"占用理由"; 退出码 0 = 被占, 1 = 空闲。
+_mk_port_conflict() { # <端口> <tcp|udp>
+    MK_CONF_FOR_CHECK="$CONF_DIR" python3 - "$1" "${2:-tcp}" <<'PY'
+import glob, json, os, socket, sys
+port = int(sys.argv[1]); kind = sys.argv[2]
+conf = os.environ.get("MK_CONF_FOR_CHECK", "")
+for f in sorted(glob.glob(os.path.join(conf, "*.json"))):
+    try:
+        with open(f, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except Exception:                                    # noqa: BLE001
+        continue
+    for ib in (doc.get("inbounds") or []):
+        try:
+            if int(ib.get("port") or 0) == port:
+                print("片段 %s 已用这个端口" % os.path.basename(f)); sys.exit(0)
+        except Exception:                                # noqa: BLE001
+            continue
+t = socket.SOCK_DGRAM if kind == "udp" else socket.SOCK_STREAM
+s = socket.socket(socket.AF_INET, t)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try:
+    s.bind(("0.0.0.0", port))
+except OSError as e:
+    print("bind %s/%d 失败: %s" % (kind, port, e)); sys.exit(0)
+finally:
+    s.close()
+sys.exit(1)
+PY
+}
+
+# 非交互取凭据: 全部自动生成 (调用方不必填)
+mk_ni_credential() {
+    local proto="$1" u pw m="" n=16
+    case "$proto" in
+        vless|vmess)
+            u="${MK_ARG_UUID:-}"
+            [[ -n "$u" ]] || u=$(python3 -c 'import uuid;print(uuid.uuid4())' 2>/dev/null)
+            if [[ ! "$u" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+                _e "  UUID 不合法 (--uuid ?): $u"
+                mk_err "UUID 不合法 (--uuid ?): $u"; return 2
+            fi
+            _g "  UUID (自动生成): $u"
+            printf '%s' "$u" ;;
+        trojan|hysteria2)
+            pw="${MK_ARG_PASSWORD:-}"
+            [[ -n "$pw" ]] || pw=$(head -c 18 /dev/urandom | base64 | tr -d '/+=' | head -c 20)
+            _g "  密码 (自动生成): ${pw:0:4}…"
+            printf '%s' "$pw" ;;
+        shadowsocks)
+            m="${MK_ARG_METHOD:-2022-blake3-aes-128-gcm}"
+            case "$m" in
+                2022-blake3-aes-256-gcm|2022-blake3-chacha20-poly1305) n=32 ;;
+                aes-256-*|chacha20-ietf-poly1305|xchacha20-ietf-poly1305) n=32 ;;
+            esac
+            pw="${MK_ARG_PASSWORD:-}"
+            [[ -n "$pw" ]] || pw=$(head -c "$n" /dev/urandom | base64 -w0)
+            _g "  Shadowsocks 加密方式 (默认): $m"
+            printf '%s|%s' "$m" "$pw" ;;
+        socks|http)
+            # ★ 非交互**不给"无认证"**: 建到公网口上就是开放代理。
+            #   要无认证的本地代理请用菜单 13 的交互路径 (它会明说代价)。
+            u="${MK_ARG_USER:-}"; [[ -n "$u" ]] || u="u$(head -c 9 /dev/urandom | base64 | tr -d '/+=' | head -c 10)"
+            pw="${MK_ARG_PASSWORD:-}"; [[ -n "$pw" ]] || pw=$(head -c 18 /dev/urandom | base64 | tr -d '/+=' | head -c 20)
+            _g "  $proto 认证 (自动生成): $u / ****"
+            printf '%s|%s' "$u" "$pw" ;;
+        *)
+            mk_err "协议 $proto 的凭据无法自动生成"; return 3 ;;
+    esac
+}
+
+# 落盘后用**内核本人**复验一次 (复用 deploy.py:525 kernel_check)。
+# 输出 "ok|bad|skip<TAB>原因"。deploy.py 已经在校验失败时删片段, 这里复验是
+# 为了给调用方一个**可引用的证据**, 并堵掉"本机没有内核 → deploy.py 只警告 →
+# 调用方把没校验过的片段当成功"这条缝 (设计文档 §5.3 第 4 条)。
+_mk_kernel_verify() { # <片段路径> <conf 目录> <deploy.py 路径>
+    python3 - "$1" "$2" "$3" <<'PY'
+import json, os, sys
+frag_path, conf_dir, dep = sys.argv[1:4]
+sys.path.insert(0, os.path.dirname(os.path.abspath(dep)))
+try:
+    import deploy
+except Exception as e:                                   # noqa: BLE001
+    print("bad\timport deploy 失败: %s" % e); raise SystemExit(0)
+try:
+    with open(frag_path, encoding="utf-8") as fh:
+        frag = json.load(fh)
+except Exception as e:                                   # noqa: BLE001
+    print("bad\t读不了片段: %s" % e); raise SystemExit(0)
+ok, out = deploy.kernel_check(frag, conf_dir)
+out = (out or "").replace("\n", " ").strip()[:400]
+if ok is True:
+    print("ok\t")
+elif ok is False:
+    print("bad\t%s" % out)
+else:
+    print("skip\t%s" % out)
+PY
+}
+
+mk_emit_json() { # <mk_run 的退出码>; 同时把要用的**进程退出码**放进 MK_EXITC
+    local rc="$1" code exitc
+    case "$rc" in
+        0) code=OK;              exitc=0 ;;
+        2) code=INVALID_ARGUMENT; exitc=2 ;;
+        3) code=UNSUPPORTED;     exitc=3 ;;
+        4) code=CONFLICT;        exitc=4 ;;
+        6) code=TIMEOUT;         exitc=6 ;;
+        *) code=INTERNAL;        exitc=1 ;;
+    esac
+    python3 - "$code" "$exitc" "$MK_ERR_MSG" "$MK_OUT_TAG" "$MK_OUT_PROTO" \
+              "$MK_OUT_PORT" "$MK_OUT_CONFIG" "$MK_OUT_SHARE" "$MK_OUT_VERIFIED" <<'PY'
+import json, os, sys
+code, exitc, err, tag, proto, port, cfg, share, verified = sys.argv[1:10]
+ok = (code == "OK")
+data = None
+msg = "created"
+if ok:
+    data = {"node": tag, "protocol": proto,
+            "port": int(port) if port else None,
+            "config": cfg,
+            "share": share or None,
+            "exists": bool(cfg) and os.path.isfile(cfg),
+            "verified": verified == "1",
+            "kernel": "xray"}
+    if not data["exists"]:
+        # "退出码 0 但文件不在" 是本项目踩过的坑 —— 不拿退出码当成功
+        ok = False; code = "INTERNAL"; exitc = "1"; data = None
+        msg = "mknode 报了成功, 但片段不在: %s" % cfg
+else:
+    msg = err or ("创建失败 (exit %s)" % exitc)
+sys.stdout.write(json.dumps({"ok": ok, "code": code, "message": msg,
+                             "data": data,
+                             "meta": {"schema": 1, "project": "xray"}},
+                            ensure_ascii=False, separators=(",", ":")) + "\n")
+PY
+    # 进程退出码由 mk_main 返回 (这里只负责打 JSON 并把它记下来)
+    MK_EXITC="$exitc"
+    return 0
+}
+
+mk_main() {
+    # 无参数 = 原来的交互式向导, 一行不改 (菜单 13 走这条)
+    if (( $# == 0 )); then
+        mk_run
+        return $?
+    fi
+    case "${1:-}" in
+        -h|--help) mk_arg_usage; return 0 ;;
+    esac
+    # --json 必须**先**看: 否则 "--bogus --json" 这种顺序下, 早期报错会走
+    # 人类可读分支, 调用方拿到的是一行红字而不是 JSON。
+    local _a
+    for _a in "$@"; do [[ "$_a" == "--json" ]] && MK_JSON=1; done
+
+    local rc
+    mk_parse_args "$@"
+    rc=$?
+    if (( rc != 0 )); then
+        if (( MK_JSON )); then
+            mk_emit_json "$rc"
+            return "$MK_EXITC"
+        fi
+        return "$rc"
+    fi
+    if (( MK_JSON )); then
+        # ★ stdout 只留最后那一行 JSON: mk_run 的人类输出(含 deploy.py 的
+        #   "[OK] 已写入片段")统统进 stderr。调用方按行 json.loads 才不会被
+        #   半截进度文本打断 —— 这条纪律在 design 文档 §5.3 里写死了。
+        mk_run >&2
+        rc=$?
+        mk_emit_json "$rc"
+        # ★ 返回 mk_emit_json 算出来的那个码, **不是** mk_emit_json 自己的
+        #   退出码 (它永远 0) —— 否则 ok:false + exit 0, 调用方只能猜。
+        return "$MK_EXITC"
+    fi
+    mk_run
+    return $?
+}
+
 mk_ask_protocol() {
+    # 非交互守卫: --proto 直接给, 不问
+    if [[ -n "${MK_ARG_PROTO:-}" ]]; then
+        printf '%s' "$MK_ARG_PROTO"; return 0
+    fi
     local p
     UI_PICK_COLS=(协议 预置档位 用途)
     UI_PICK_ROWS=""
@@ -383,6 +978,37 @@ _mk_proto_hint() {
 }
 
 mk_ask_port() {
+    # 非交互守卫: --port 直接给。占用 → 退出码 4 (CONFLICT), 不替调用方换端口 ——
+    # 换掉端口会让"我让你开 30001"和"实际开在 3xxxx"之间出现一个没人知道的差。
+    # 没给 --port 就自动选一个空闲端口 (与交互路径"回车=自动"同义), 不读 stdin。
+    if (( MK_NI )); then
+        local p="${MK_ARG_PORT:-}"
+        if [[ -z "$p" ]]; then
+            p="$(x_random_free_port 2>/dev/null)"
+            [[ -n "$p" ]] || { _e "  找不到空闲端口"; mk_err "找不到空闲端口"; return 1; }
+            _o "    没给 --port, 自动分配到端口 $p"
+        fi
+        [[ "$p" =~ ^[0-9]+$ ]] && (( p >= 1 && p <= 65535 )) || {
+            _e "  端口不合法: $p"
+            mk_err "端口不合法: $p (1-65535)"; return 2; }
+        if x_port_taken "$p" 2>/dev/null; then
+            local _h; _h=$(x_port_holder "$p" 2>/dev/null)
+            _e "  端口 $p 已被占用: $_h"
+            _o "    可用: $(x_port_suggest "$p" 3 2>/dev/null | paste -sd' ' -)"
+            mk_err "端口 $p 已被占用${_h:+ ($_h)}"
+            return 4
+        fi
+        # ss 不可用 / 片段里已配置但服务停了 —— 这两类 x_port_taken 都看不见
+        local _why _kind="tcp"
+        case "${MK_ARG_PROTO:-}" in hysteria2|tuic) _kind="udp" ;; esac
+        if _why=$(_mk_port_conflict "$p" "$_kind"); then
+            _e "  端口 $p 不可用: $_why"
+            _o "    可用: $(x_port_suggest "$p" 3 2>/dev/null | paste -sd' ' -)"
+            mk_err "端口 $p 已被占用 ($_why)"
+            return 4
+        fi
+        printf '%s' "$p"; return 0
+    fi
     local p
     read -rp "  监听端口 (回车=自动选空闲端口): " p
     if [[ -z "$p" ]]; then
@@ -402,6 +1028,10 @@ mk_ask_port() {
 }
 
 mk_ask_tier() {
+    # 非交互守卫: --tier 直接给, 不给就是 cdn (与交互路径回车同义)。不问、不画菜单。
+    if (( MK_NI )); then
+        printf '%s' "${MK_ARG_TIER:-cdn}"; return 0
+    fi
     # ★ 原来 `*) printf 'cdn'` —— 敲错 / 敲 9 / 直接回车, 一律当"CDN"。
     #   用 ui_ask_num: 越界会重画列表问一遍, 回车才走默认 1。
     ui_note "  1) CDN 直连    Xray 监听 0.0.0.0, Cloudflare 回源到端口"
@@ -411,6 +1041,10 @@ mk_ask_tier() {
 }
 
 mk_ask_credential() {
+    # 非交互守卫: 凭据一律自动生成 (UUID / 密码 / SS 加密方式 / socks 认证)
+    if (( MK_NI )); then
+        mk_ni_credential "$1"; return $?
+    fi
     local proto="$1" v1 v2
     case "$proto" in
         vless|vmess)
@@ -478,6 +1112,14 @@ mk_run() {
     _mk_source cert.sh  2>/dev/null || true
     _mk_source deploy.sh 2>/dev/null || true   # 无 shell 版, 走 python
 
+    # 非交互: 校验 --proto/--preset/--tag 是否存在/可用。
+    # ★ 放在这里 (source 了 preset.sh 之后、任何副作用之前): 协议是否存在只有
+    #   预置表说了算, 复制一份清单到适配层必然漂移; 而"建到一半才发现 tag 撞了"
+    #   会留下一个没人认领的半成品。
+    if (( MK_NI )); then
+        mk_ni_validate || return $?
+    fi
+
     _o "════════ 用预置创建节点 ════════"
 
     # ★ 这里**不**问服务器标识。
@@ -490,8 +1132,16 @@ mk_run() {
     echo
 
     # 选预置, 输出 传输/加密/显示名/说明 四行
+    # 非交互: --preset 直接取 (mk_ni_preset 的返回值与 x_preset_ask 同构),
+    # 没给就用 1 —— 非交互下**不能**掉回 x_preset_ask 的编号菜单 (stdin 一 EOF
+    # 就变成"已取消", 而调用方明明给了完整参数)。
     local picked
-    picked=$(x_preset_ask "$proto") || { _y "已取消"; return 1; }
+    if (( MK_NI )); then
+        picked=$(mk_ni_preset "$proto" "${MK_ARG_PRESET:-1}"); _prc=$?
+        (( _prc == 0 )) || { mk_err_sync "$_prc"; return "$_prc"; }
+    else
+        picked=$(x_preset_ask "$proto") || { _y "已取消"; return 1; }
+    fi
     local IFS=$'\n'
     local tr sec disp desc enh
     # 第 6 行是"加密增强"标记 (见 preset.sh)。老表没有这列时 x_preset_ask
@@ -504,11 +1154,15 @@ mk_run() {
     _y "        $desc"
     echo
 
-    local port; port=$(mk_ask_port) || return 1
+    local port
+    port=$(mk_ask_port); _prc=$?
+    (( _prc == 0 )) || { mk_err_sync "$_prc"; return "$_prc"; }
     local tier; tier=$(mk_ask_tier)
     echo
 
-    local cred; cred=$(mk_ask_credential "$proto") || return 1
+    local cred
+    cred=$(mk_ask_credential "$proto"); _prc=$?
+    (( _prc == 0 )) || { mk_err_sync "$_prc"; return "$_prc"; }
 
     # ---- XHTTP 的上下行模式 (mode) ----
     #
@@ -561,15 +1215,22 @@ mk_run() {
         #   ② `|| return 0` 让 mknode 以**成功**退出, 于是节点没建成、一句错都
         #      不报就回到菜单。用户只会以为自己点错了。
         #   现在默认值交给 ui_ask_num 的第 4 个参数, 回车就是真的取默认值。
-        local mc
-        mc=$(ui_ask_num "上下行模式" 1 4 "$def_i") || { _y "  已取消, 没有创建任何文件"; return 1; }
-        case "$mc" in
-            1) xhttp_mode="stream-up" ;;
-            2) xhttp_mode="packet-up" ;;
-            3) xhttp_mode="stream-one" ;;
-            *) xhttp_mode="auto" ;;
-        esac
-        _g "    上下行模式: $xhttp_mode"
+        if (( MK_NI )); then
+            # 非交互: --xhttp-mode 优先, 否则取上面算好的默认档 (reality→stream-up)。
+            # 不再问 —— 一提问就意味着 stdin 被吃, 而 stdin 是管道时 read 立刻 EOF。
+            xhttp_mode="${MK_ARG_XHTTP_MODE:-$def_m}"
+            _g "    上下行模式: $xhttp_mode (非交互: --xhttp-mode 默认 $def_m)"
+        else
+            local mc
+            mc=$(ui_ask_num "上下行模式" 1 4 "$def_i") || { _y "  已取消, 没有创建任何文件"; return 1; }
+            case "$mc" in
+                1) xhttp_mode="stream-up" ;;
+                2) xhttp_mode="packet-up" ;;
+                3) xhttp_mode="stream-one" ;;
+                *) xhttp_mode="auto" ;;
+            esac
+            _g "    上下行模式: $xhttp_mode"
+        fi
     fi
 
     # ---- ECH: 独立可选项 ----
@@ -590,12 +1251,23 @@ mk_run() {
         _o "          源站不需要、也不该有那份私钥。"
         _o "    取值: 从域名的 HTTPS RR 自动取, 取不到会明确告警(并让节点先能用)。"
         local _ec=""
-        read -rp "  选择 [1-2, 回车=2 开]: " _ec || _ec=""
-        case "${_ec:-2}" in
-            1) mk_ech="" ;;
-            *) mk_ech="1" ;;
-        esac
-        [[ -n "$mk_ech" ]] && _g "    ECH: 开" || _g "    ECH: 不开"
+        if (( MK_NI )); then
+            # 非交互默认 **关**: ECH 要求域名的 HTTPS RR 里真有 ech= 记录,
+            # 编不出来就会让这条节点在 CDN 边缘被拒。预置自带 ech (⑤) 时
+            # 下面 python 侧会强制打开, 不受这里影响。
+            case "${MK_ARG_ECH:-off}" in
+                on|1|yes) mk_ech="1" ;;
+                *) mk_ech="" ;;
+            esac
+            _g "    ECH: $([[ -n "$mk_ech" ]] && printf '开' || printf '不开') (非交互: --ech ${MK_ARG_ECH:-off})"
+        else
+            read -rp "  选择 [1-2, 回车=2 开]: " _ec || _ec=""
+            case "${_ec:-2}" in
+                1) mk_ech="" ;;
+                *) mk_ech="1" ;;
+            esac
+            [[ -n "$mk_ech" ]] && _g "    ECH: 开" || _g "    ECH: 不开"
+        fi
     fi
 
     # ---- 组装规格 ----
@@ -608,8 +1280,17 @@ mk_run() {
     #   认不出谁是谁; 三个内核共用一个服务器时也看不出节点归属。
     #
     #   新约定: x-<协议><两位编号>-<安全>[-CDN]  (x 前缀表明是 Xray 建的)
-    local _n; _n=$(x_next_index "$proto" "$CONF_DIR" 2>/dev/null || echo 1)
-    local tag; tag=$(x_node_tag "$proto" "$_n" "$sec" "$([[ "$tier" == *cdn* ]] && echo cdn)")
+    #
+    # 非交互: --tag 直接落 opts["tag"] (语法/前缀/重复在 mk_ni_validate 与
+    # mk_parse_args 里已经验过, 这里只负责赋值)。
+    local tag
+    if [[ -n "${MK_ARG_TAG:-}" ]]; then
+        tag="$MK_ARG_TAG"
+        _g "  节点 tag (--tag): $tag"
+    else
+        local _n; _n=$(x_next_index "$proto" "$CONF_DIR" 2>/dev/null || echo 1)
+        tag=$(x_node_tag "$proto" "$_n" "$sec" "$([[ "$tier" == *cdn* ]] && echo cdn)")
+    fi
     # 域名与证书 —— 证书方案是一等公民 (照 sing-box-core 的 sb_ask_cert 形状)
     #
     # ★ 原来这里只收一个域名, 从不给 cert_file/key_file → 生成的 TLS 入站
@@ -624,7 +1305,7 @@ mk_run() {
     #   三条路都通, 且每条都把**代价**说清楚 (自签=只有支持 pin 的客户端能连)。
     local domain="" cert_file="" key_file="" cert_trusted="" cert_pin=""
     if [[ "$sec" == "tls" ]]; then
-        _mk_ask_cert_scheme || return 1
+        _mk_ask_cert_scheme || return $?
         domain="$MK_CERT_DOMAIN"
         cert_file="$MK_CERT_FILE"
         key_file="$MK_CERT_KEY"
@@ -651,11 +1332,19 @@ mk_run() {
             _o "      ① 先在 菜单 5) 证书管理 里申请一张 $domain 的真证书, 再来建"
             _o "      ② 改用直连档 (自签 + 客户端 pin 是可行的, 只有 CDN 不行)"
             _o "      ③ 改用 REALITY 档 (不需要证书)"
-            read -rp "  仍要按自签继续 (CDN 回源会失败)? [y/N]: " _go || _go=""
-            case "$_go" in
-                y|Y|yes|YES) _y "  已按你的要求继续 —— 这条节点 CDN 回源大概率不通" ;;
-                *) _o "  已取消, 没有创建任何文件"; return 1 ;;
-            esac
+            if (( MK_NI )); then
+                # 非交互不能停在问句上 (stdin 是管道 → read 立刻 EOF → 会被当成
+                # "拒绝"而建不出节点)。--yes 的语义就是"接受代价继续",
+                # 代价已经写在上面几行了。
+                _y "  非交互: 按 --yes 继续 —— 这条节点 CDN 回源大概率不通"
+            else
+                local _go=""
+                read -rp "  仍要按自签继续 (CDN 回源会失败)? [y/N]: " _go || _go=""
+                case "$_go" in
+                    y|Y|yes|YES) _y "  已按你的要求继续 —— 这条节点 CDN 回源大概率不通" ;;
+                    *) _o "  已取消, 没有创建任何文件"; return 1 ;;
+                esac
+            fi
         fi
     fi
 
@@ -774,7 +1463,16 @@ mk_run() {
     #   _mk_reality_dest 顶部的说明 (审计 X-01)。
     MK_DEST=""
     if [[ "$sec" == "reality" ]]; then
-        MK_DEST=$(_mk_reality_dest) || return 1
+        if ! MK_DEST=$(_mk_reality_dest); then
+            # ★ _mk_reality_dest 跑在命令替换里 (子 shell): 它在里面设的
+            #   MK_ERR_MSG 传不回来, 所以失败理由必须**在这里**再写一次。
+            #[ -n "${MK_ERR_MSG}" ] || MK_ERR_MSG=...
+            [[ -n "$MK_ERR_MSG" ]] || MK_ERR_MSG="REALITY 需要伪装域名: 给 --dest 或 --domain"
+            # 非交互下"没有伪装目标"是调用方输入缺项 (--dest/--domain),
+            # 用 2 而不是 1: 调用方要能区分"参数没给全"和"我们内部崩了"。
+            (( MK_NI )) && return 2
+            return 1
+        fi
         _g "  伪装域名 (target/SNI): $MK_DEST"
         _o "    REALITY 会把非本协议的握手转发到 $MK_DEST:443, 借它的证书伪装。"
     fi
@@ -878,13 +1576,33 @@ PY
     ) || { _e "  组装规格失败"; return 1; }
 
     # ---- REALITY 需要的公钥/私钥 ----
+    #
+    # ★ 自动生成 (照 batch.sh:875-905), 不再逼用户手抄 `xray x25519` 的两行输出。
+    #   取值顺序见 _mk_reality_keypair: 显式给(--reality-key/--reality-pub 或
+    #   MK_REALITY_* / X_BATCH_REALITY_*) → 内核现生成 → 都没有才回退手抄。
+    #   非交互下"都没有"直接报 3 (UNSUPPORTED): 让调用方知道该给什么, 而不是
+    #   卡在一个不会有人回答的 read 上 (stdin 是管道时 read 立刻 EOF)。
     if [[ "$sec" == "reality" ]]; then
-        _y "  REALITY 需要密钥对。公钥必须与私钥配对, 且会写进分享链接。"
-        read -rp "  私钥 (私钥文件路径或直接粘贴): " pk
-        [[ -z "$pk" ]] && { _e "  REALITY 需要私钥"; return 1; }
-        local pb
-        read -rp "  公钥 (对应公钥, 分享链接要用): " pb
-        [[ -z "$pb" ]] && { _e "  REALITY 需要公钥, 否则分享链接会被客户端静默丢弃"; return 1; }
+        local pk="" pb="" kp
+        kp=$(_mk_reality_keypair)
+        if [[ -n "$kp" ]]; then
+            pk="${kp%%$'\t'*}"
+            pb="${kp#*$'\t'}"
+            _g "  已自动生成 REALITY 密钥对 (xray x25519), 不需要手抄"
+        elif (( MK_NI )); then
+            _e "  REALITY 需要密钥对, 但本机内核给不出 x25519"
+            _o "    给法: --reality-key <私钥> --reality-pub <公钥>"
+            _o "          (或 MK_REALITY_PRIVATE_KEY / MK_REALITY_PUBLIC_KEY)"
+            MK_ERR_MSG="REALITY 密钥对生成失败: 内核没有 x25519 子命令, 请给 --reality-key/--reality-pub"
+            return 3
+        else
+            _y "  REALITY 需要密钥对。公钥必须与私钥配对, 且会写进分享链接。"
+            _o "    (本机内核给不出 x25519, 只能手抄: xray x25519)"
+            read -rp "  私钥 (私钥文件路径或直接粘贴): " pk
+            [[ -z "$pk" ]] && { _e "  REALITY 需要私钥"; return 1; }
+            read -rp "  公钥 (对应公钥, 分享链接要用): " pb
+            [[ -z "$pb" ]] && { _e "  REALITY 需要公钥, 否则分享链接会被客户端静默丢弃"; return 1; }
+        fi
         # ★ 这里原来写的是 `import json,sys`, 下一行却用了 os.environ ——
         #   NameError, python 非零退出, 命令替换拿到**空串**, 于是 opts_json
         #   被静默清空。接着 deploy.py 报的却是:
@@ -901,6 +1619,7 @@ print(json.dumps(o,ensure_ascii=False))" "$opts_json") || _new_opts=""
         # 不能拿着空串往下走 —— 那样报错信息会指向完全无关的地方。
         if [[ -z "$_new_opts" ]]; then
             _e "  拼装 REALITY 密钥对时出错, 已中止 (没有创建任何文件)"
+            MK_ERR_MSG="REALITY 密钥对拼装失败 (内部错误)"
             return 1
         fi
         opts_json="$_new_opts"
@@ -921,13 +1640,45 @@ print(json.dumps(o,ensure_ascii=False))" "$opts_json") || _new_opts=""
     else plan_py="$(_mk_lib deploy.py)" || return 1
               _MK_TMP+=("$plan_py"); fi
 
-    python3 "$plan_py" --config-json "$opts_json" \
-            --conf-dir "$CONF_DIR" --share-dir "$SHARE_DIR" --apply 2>&1 | sed 's/^/  /'
-    local rc=${PIPESTATUS[0]}
+    # ★ 输出先落一份到临时文件再转 stderr, 为的是失败时能把**deploy.py 的原文**
+    #   带进 MK_ERR_MSG (--json 时调用方只能看到一行 JSON; 让它看到"CDN 档位下
+    #   裸 TCP + 无加密不可用"这种具体理由, 而不是一句"创建失败")。
+    local _dlog rc
+    _dlog=$(mktemp -t mknode-deploy.XXXXXX 2>/dev/null) || _dlog=""
+    if [[ -n "$_dlog" ]]; then
+        python3 "$plan_py" --config-json "$opts_json" \
+                --conf-dir "$CONF_DIR" --share-dir "$SHARE_DIR" --apply >"$_dlog" 2>&1
+        rc=$?
+        sed 's/^/  /' "$_dlog" >&2
+    else
+        python3 "$plan_py" --config-json "$opts_json" \
+                --conf-dir "$CONF_DIR" --share-dir "$SHARE_DIR" --apply 2>&1 | sed 's/^/  /' >&2
+        rc=${PIPESTATUS[0]}
+    fi
     if (( rc != 0 )); then
+        # 规划阶段就不可行 (端口/域名/传输组合) 属于**调用方参数问题** → 2;
+        # 落盘/校验/nginx 阶段的失败是内部问题 → 1。
+        local _why=""
+        if [[ -n "$_dlog" ]]; then
+            # "不可行" 后面还有几行 "  - 理由" (理由本身是多行的), 一起带上,
+            # 否则调用方只拿到一个冒号。
+            _why=$(awk '/不可行/{f=1;n=0} f&&n<5{print;n++}' "$_dlog" 2>/dev/null \
+                   | tr '\n' ' ' | tr -s ' ' | cut -c1-400)
+            [[ -n "$_why" ]] || _why=$(grep -v '^[[:space:]]*$' "$_dlog" 2>/dev/null \
+                                       | tail -3 | tr '\n' ' ' | cut -c1-400)
+        fi
+        [[ -n "$_dlog" ]] && rm -f "$_dlog"
         _e "  未创建"
+        MK_ERR_MSG="未创建: ${_why:-deploy.py 退出码 $rc}"
+        # 只有非交互才把"规划不可行"改判成 2 (调用方要能区分参数问题);
+        # 交互路径保持原样返回 deploy.py 的退出码 —— 不改变菜单的手感。
+        if (( MK_NI )) && [[ "$_why" == *不可行* ]]; then
+            MK_ERR_MSG="组合不可行: ${_why}"
+            return 2
+        fi
         return "$rc"
     fi
+    [[ -n "$_dlog" ]] && rm -f "$_dlog"
 
     # ★ 落盘之后**回头看一眼文件在不在** —— 不拿退出码当成功。
     #   "退出码 0 但什么都没写"正是上面那个缺陷的形态, 而它骗过了所有人。
@@ -937,17 +1688,53 @@ print(json.dumps(o,ensure_ascii=False))" "$opts_json") || _new_opts=""
            'import json,sys; print(json.load(sys.stdin).get("tag",""))' 2>/dev/null)
     _frag="$CONF_DIR/${_tag:-?}.json"
     if [[ -n "$_tag" && -f "$_frag" ]]; then
+        # ---- 写后复验: 用内核本人再过一遍 (deploy.py 已经跑过一次, 这里再跑
+        #      一次是为了拿到**可引用的证据**, 并堵掉"本机没有内核 → deploy.py
+        #      只警告 → 调用方把没校验过的片段当成功"这条缝) ----
+        local _vres _vst _vwhy
+        _vres=$(_mk_kernel_verify "$_frag" "$CONF_DIR" "$plan_py")
+        _vst="${_vres%%$'\t'*}"
+        _vwhy="${_vres#*$'\t'}"
+        case "$_vst" in
+            ok)
+                MK_OUT_VERIFIED=1
+                (( MK_NI )) && _g "  已用内核复验 (xray run -test): 通过" ;;
+            bad)
+                _e "  片段过不了内核校验 (xray run -test):"
+                _e "    $_vwhy"
+                MK_ERR_MSG="片段过不了内核 run -test: $_vwhy"
+                return 1 ;;
+            *)
+                _y "  无法用内核复验 (找不到可用的 xray 二进制): $_vwhy"
+                if (( MK_NI )); then
+                    # 跳过 ≠ 成功: 没校验过的片段不能当"创建成功"交付给调用方。
+                    _e "  非交互: 无内核可校验 = 不视为创建成功 (片段留在 $_frag)"
+                    MK_ERR_MSG="片段已写入但无法用内核校验 (找不到 xray): $_vwhy"
+                    return 1
+                fi ;;
+        esac
+        MK_OUT_TAG="$_tag"
+        MK_OUT_PROTO="$proto"
+        MK_OUT_PORT="$port"
+        MK_OUT_CONFIG="$(cd "$(dirname "$_frag")" && pwd)/$(basename "$_frag")"
+        MK_OUT_SHARE="$SHARE_DIR/$_tag.json"
         _g "  完成。片段: $_frag"
         _g "  重启服务后生效: 菜单 8) 服务与配置 → 2) 校验配置并重载"
     else
         _e "  deploy.py 报了成功, 但片段不在: $_frag"
         _e "  没有创建成功 —— 请把上面几行完整贴出来"
+        MK_ERR_MSG="deploy.py 报了成功, 但片段不在: $_frag"
         return 1
     fi
     return 0
 }
 
-cleanup() { [[ ${#_MK_TMP[@]} -gt 0 ]] && rm -f "${_MK_TMP[@]}"; }
+cleanup() {
+    [[ ${#_MK_TMP[@]} -gt 0 ]] && rm -f "${_MK_TMP[@]}"
+    [[ -n "${MK_ERR_FILE:-}" ]] && rm -f "$MK_ERR_FILE"
+}
 trap cleanup EXIT
 
-[[ "${BASH_SOURCE[0]:-$0}" == "$0" ]] && mk_run
+# 无参数 → mk_run (原交互菜单, 与改动前完全一致);
+# 有参数 → 非交互前端 (PCC server node create 走这条)。
+[[ "${BASH_SOURCE[0]:-$0}" == "$0" ]] && mk_main "$@"
