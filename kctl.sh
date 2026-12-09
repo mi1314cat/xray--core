@@ -165,10 +165,30 @@ cmd_capabilities() {
                        "$ROOT/conf/lib/preset.sh" 2>/dev/null | paste -sd, -)"
     fi
   fi
+  # ---- 两个只读子命令, supported 按**本机实况**报, 不预设 true (能力表不撒谎):
+  #   validate 需要 ① conf/ 存在 ② 本机有 xray 二进制 (没有内核就没法 run -test);
+  #   export   只需要 conf/ 存在 (纯读片段, 不需要内核)。
+  local validate_ok="false" export_ok="false" xray_bin="" vreason="" c
+  if [[ -d "$ROOT/conf" ]]; then
+    export_ok="true"
+    for c in "${XRAY_BIN:-}" "${XRAY_BASE:-}/xrayls" "${XRAY_BASE:-}/bin/xray" \
+             "$ROOT/bin/xray" /usr/local/bin/xray /usr/bin/xray; do
+      [[ -n "$c" && -x "$c" ]] && { validate_ok="true"; xray_bin="$c"; break; }
+    done
+    if [[ "$validate_ok" != "true" ]]; then
+      c="$(command -v xray 2>/dev/null || true)"
+      [[ -n "$c" && -x "$c" ]] && { validate_ok="true"; xray_bin="$c"; }
+    fi
+    [[ "$validate_ok" == "true" ]] || \
+      vreason="本机找不到 xray 内核二进制（无法执行 xray run -test）"
+  else
+    vreason="服务端 conf/ 目录不存在（未安装）"
+  fi
   emit "$(python3 - "$role" "$has_client" "$remove_ok" "$SCHEMA" "$CLIENT_PREFIX" \
-                          "$create_ok" "$create_protos" <<'PY'
+                          "$create_ok" "$create_protos" "$validate_ok" \
+                          "$export_ok" "$xray_bin" "$vreason" <<'PY'
 import json, sys
-role, hc, hs, schema, cprefix, cok, cprotos = sys.argv[1:8]
+role, hc, hs, schema, cprefix, cok, cprotos, vok, eok, kbin, vreason = sys.argv[1:12]
 b = lambda s: s == "true"
 protos = [p for p in (cprotos or "").split(",") if p]
 print(json.dumps({
@@ -201,6 +221,22 @@ print(json.dumps({
                             "reason": "conf/mknode.sh 缺少 argv 前端（旧版本脚本）"}),
     "server.node.remove": {"supported": b(hs), "since": 1 if b(hs) else None,
                            "reason": None if b(hs) else "缺少 conf/node.sh（删除入口）"},
+    # validate：整目录 `xray run -test -confdir <conf>` 为准（能抓跨片段冲突），
+    # 失败时用 conf/lib/deploy.py 的 kernel_check 逐片段归属；只读，不动服务。
+    "server.config.validate": ({"supported": True, "since": 1, "json": True,
+                                "read_only": True, "kernel_check": "xray run -test",
+                                "kernel_bin": kbin or None}
+                               if b(vok) else
+                               {"supported": False, "reason": vreason or "缺少校验前提"}),
+    # export：纯读 conf/*.json（排除 00-base.json），**白名单**只出
+    # name/protocol/port/config，凭据从头到尾不读 → secrets_included:false。
+    "server.node.export": ({"supported": True, "since": 1, "json": True,
+                            "read_only": True, "secrets_included": False,
+                            "excludes": ["00-base.json"],
+                            "fields": ["name", "protocol", "port", "config"]}
+                           if b(eok) else
+                           {"supported": False,
+                            "reason": "服务端 conf/ 目录不存在（未安装）"}),
     "service.control":    {"supported": True, "since": 1},
   },
   "prefix": {"server": "X_SERVER_NAME", "client": "由 xbd subs.json 的 prefix 提供"},
@@ -463,6 +499,219 @@ PY
 )"; rc=$?
   [[ $rc -ne 0 || -z "$out" ]] && { JSON=1; _json_fail INTERNAL "读取服务端节点失败" "null" 1; }
   emit "$out" "ok"
+}
+
+# ------------------------------------------------- server config validate
+# `kctl.sh server config validate --json`
+#
+# 判据只有一条: **内核自己怎么说**。适配层不做 JSON schema 校验、不猜字段 ——
+# 第二套校验迟早和内核漂移, 还会把内核能跑过的配置判成坏 (假失败)。
+#
+# 两个层次, 各有分工 (实测都必要):
+#   ① 整目录 `xray run -test -confdir <conf>`: 与 xrayls.service 的加载形态
+#      逐字一致, 能抓出**跨片段**的错 (重复 tag/端口、合并后字段打架) ——
+#      逐片段隔离校验永远看不到这类错, 会把真坏配置报成 valid, 那是假成功。
+#   ② 整目录失败时, 再用仓库既有 `conf/lib/deploy.py:525 kernel_check()`
+#      **逐片段**复跑, 把错误归属到具体文件; 输出仍是内核原文, 不翻译、不改写。
+#   二进制定位复用 deploy.py 的 `_xray_bin()` (XRAY_BIN → $XRAY_BASE/xrayls →
+#   $XRAY_BASE/bin/xray → /usr/local/bin/xray …), 与建节点时的校验同一套口径,
+#   适配层不自己再排一遍候选表。
+cmd_server_config_validate() {
+  # 只读子命令, 没有选项; 多给的参数一律报错 (静默忽略 = 调用方以为改了行为)
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --json) JSON=1; shift ;;
+      *) JSON=1; _json_fail INVALID_ARGUMENT "server config validate 不接受参数: $1" "null" 2 ;;
+    esac
+  done
+  local conf="$ROOT/conf"
+  # 未安装: 没有 conf/ 目录 = 没有服务端组件, 不是"配置坏了"
+  [[ -d "$conf" ]] || { JSON=1; _json_fail UNSUPPORTED "服务端未安装（缺少 conf/ 目录）" "null" 3; }
+  # deploy.py 在安装目录的 conf/lib 里；沙箱 (XRAY_ROOT=/tmp/...) 里没有时退回
+  # kctl.sh 自己所在仓库的 conf/lib —— 两边都是**同一份** deploy.py, 不复制。
+  local lib="$conf/lib"
+  [[ -d "$lib" ]] || lib="$_script_dir/conf/lib"
+  local st="" msg="" data=""
+  IFS=$'\t' read -r st msg data < <(python3 - "$conf" "$lib" <<'PY'
+import glob, json, os, subprocess, sys
+confdir, libdir = sys.argv[1], sys.argv[2]
+sys.path.insert(0, libdir)
+
+def out(status, message, data):
+    # 单行 TSV: status \t message \t data(compact JSON)。data 里的 \t 已被
+    # json.dumps 转义成 \\t, 所以 read -r 三个变量不会被内核原文切断。
+    print("\t".join([status, message, json.dumps(data, ensure_ascii=False)]))
+    raise SystemExit(0)
+
+try:
+    import deploy                      # 仓库既有: conf/lib/deploy.py
+except Exception as e:                 # noqa: BLE001
+    out("internal", "无法加载 conf/lib/deploy.py: %s" % e, None)
+
+confdir = os.path.abspath(confdir)
+files = sorted(glob.glob(os.path.join(confdir, "*.json")))
+
+def tail(s, n=600):
+    s = (s or "").strip()
+    return s if len(s) <= n else "…" + s[-n:]
+
+data = {"kernel": "xray", "config": confdir, "valid": False,
+        "cmd": "xray run -test -confdir %s" % confdir,
+        "output_tail": "", "files": [os.path.basename(p) for p in files]}
+
+if not files:
+    # 空 confdir 不是"配置合法": 内核在空目录上会以 EOF 失败, 但那是"没装/没生成",
+    # 报 INVALID_CONFIG 会让调用方以为自己的配置写错了。
+    data["installed"] = False
+    out("unsupported", "conf 目录里没有任何 *.json 配置文件（未安装 / 尚未生成节点）", data)
+
+exe = deploy._xray_bin()
+if not exe:
+    data["output_tail"] = ("找不到 xray 内核二进制（XRAY_BIN / $XRAY_BASE/xrayls / "
+                           "$XRAY_BASE/bin/xray / PATH 里的 xray）：无法校验")
+    out("unsupported", "本机没有 xray 内核二进制，无法执行 xray run -test", data)
+
+try:
+    # stderr 并进 stdout: 内核自己的行序被保留, 末尾就是真正的结论
+    # ("Configuration OK." 或 "Failed to start: …" 那一段)。
+    p = subprocess.run([exe, "run", "-test", "-confdir", confdir],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       text=True, timeout=90)
+except Exception as e:                 # noqa: BLE001
+    data["output_tail"] = "内核校验没跑起来: %s" % e
+    out("unsupported", "xray run -test 没跑起来: %s" % e, data)
+
+raw = (p.stdout or "").strip()
+data["kernel_bin"] = exe
+data["output_tail"] = tail(raw)
+
+if p.returncode == 0 and "Configuration OK." in raw:
+    data["valid"] = True
+    out("ok", "valid", data)
+
+# ---- 整目录被拒: 逐层归属到文件 (复用 kernel_check, 不另写校验) ----
+# 先单独验 00-base.json: 它坏了会让每个片段都跟着失败, 先验才不会把锅甩给片段。
+details, bad_file = [], ""
+base_ok, base_out = deploy.kernel_check({"inbounds": []}, confdir)
+if base_ok is False:
+    bad_file = "00-base.json"
+    details.append({"file": "00-base.json", "ok": False,
+                    "output_tail": tail(base_out, 500)})
+else:
+    for path in files:
+        name = os.path.basename(path)
+        if name.startswith("00-"):
+            continue
+        try:
+            doc = json.load(open(path, encoding="utf-8"))
+        except Exception as e:         # noqa: BLE001
+            if not bad_file:
+                bad_file = name
+            details.append({"file": name, "ok": False,
+                            "output_tail": "JSON 解析失败: %s" % e})
+            continue
+        ok, fout = deploy.kernel_check(doc, confdir)
+        details.append({"file": name, "ok": ok, "output_tail": tail(fout, 500)})
+        if ok is False and not bad_file:
+            bad_file = name
+
+data["fragments"] = details
+data["file"] = bad_file or None
+if bad_file:
+    msg = "配置无效: %s（内核拒绝）" % bad_file
+    # output_tail 保留**整目录**的原文(引用的是真实 conf 路径, 好读);
+    # 归属文件的内核原文在 fragments[] 里, 两条都在, 不互相覆盖。
+    if not data["output_tail"]:
+        for d in details:
+            if d["file"] == bad_file and d["output_tail"]:
+                data["output_tail"] = d["output_tail"]
+                break
+else:
+    msg = "配置无效: 合并后内核拒绝（各片段单独均通过，疑似跨片段冲突）"
+out("invalid", msg, data)
+PY
+)
+  case "$st" in
+    ok)   emit "$data" "valid" ;;
+    invalid) JSON=1; _json_fail INVALID_CONFIG "$msg" "$data" 1 ;;
+    unsupported) JSON=1; _json_fail UNSUPPORTED "$msg" "$data" 3 ;;
+    *) JSON=1; _json_fail INTERNAL "${msg:-校验没跑起来}" "${data:-null}" 1 ;;
+  esac
+}
+
+# --------------------------------------------------------- server node export
+# `kctl.sh server node export [--name <tag>] --json`
+#
+# 只导"看得见的骨架": name(文件名去 .json) / protocol / port / config 绝对路径。
+# **绝不输出凭据**: 这里不是"过滤敏感字段", 而是**白名单重建** —— 只从片段里挑
+# inbounds[0].protocol 与 inbounds[0].port 两个值, settings/clients/streamSettings
+# (uuid、密码、私钥、reality privateKey、证书私钥) 从头到尾没被读到, 结构上就不
+# 可能泄进输出 (测试对全输出 grep uuid/privateKey/PEM 断言, 见交接报告)。
+cmd_server_node_export() {
+  local name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name|--tag) _need_val "$1" "$#" "${2:-}"; name="$2"; shift 2 ;;
+      --json) JSON=1; shift ;;
+      *) JSON=1; _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2 ;;
+    esac
+  done
+  local conf="$ROOT/conf"
+  [[ -d "$conf" ]] || { JSON=1; _json_fail UNSUPPORTED "服务端未安装（缺少 conf/ 目录）" "null" 3; }
+  local st="" msg="" data=""
+  IFS=$'\t' read -r st msg data < <(python3 - "$conf" "$name" <<'PY'
+import glob, json, os, sys
+confdir, want = sys.argv[1], sys.argv[2]
+confdir = os.path.abspath(confdir)
+
+def out(status, message, data):
+    print("\t".join([status, message, json.dumps(data, ensure_ascii=False)]))
+    raise SystemExit(0)
+
+# 节点 = conf/*.json, 排除 00-base.json (公共段: 日志/出站, 不是节点)
+files = [p for p in sorted(glob.glob(os.path.join(confdir, "*.json")))
+         if not os.path.basename(p).startswith("00-")]
+
+if want:
+    sel = [p for p in files if os.path.basename(p)[:-5] == want]
+    if not sel:
+        out("not_found", "找不到节点 %s（%s 下没有 %s.json）" % (want, confdir, want),
+            {"name": want, "searched": confdir})
+    files = sel
+
+nodes, unreadable = [], []
+for path in files:
+    name = os.path.basename(path)[:-5]
+    try:
+        doc = json.load(open(path, encoding="utf-8"))
+    except Exception as e:             # noqa: BLE001
+        unreadable.append({"name": name, "reason": "JSON 解析失败: %s" % str(e)[:160]})
+        continue
+    ibs = doc.get("inbounds") if isinstance(doc, dict) else None
+    ib = ibs[0] if isinstance(ibs, list) and ibs and isinstance(ibs[0], dict) else {}
+    # ★ 白名单重建: 只写这四个字段。不复制 doc/ib, 凭据不可能被顺手带出去。
+    nodes.append({"name": name,
+                  "protocol": ib.get("protocol") or "",
+                  "port": ib.get("port"),
+                  "config": os.path.abspath(path)})
+
+if want and not nodes:
+    # 点名的片段读不出来 → 不能报 NOT_FOUND (文件明明在), 那是骗调用方
+    out("internal", "节点 %s 的片段读不出来: %s" % (want, unreadable[0]["reason"] if unreadable else "未知"),
+        {"name": want, "unreadable": unreadable})
+
+payload = {"kernel": "xray", "secrets_included": False,
+           "nodes": nodes, "unreadable": unreadable}
+if want:
+    payload["exported"] = 1
+out("ok", "exported", payload)
+PY
+)
+  case "$st" in
+    ok)        emit "$data" "exported" ;;
+    not_found) JSON=1; _json_fail NOT_FOUND "$msg" "$data" 4 ;;
+    *)         JSON=1; _json_fail INTERNAL "${msg:-导出失败}" "${data:-null}" 1 ;;
+  esac
 }
 
 cmd_server_node_remove() {
@@ -913,11 +1162,18 @@ case "$CMD" in
     sub="${1:-}"; shift || true
     case "$sub" in
       nodes) cmd_server_nodes ;;
+      config)
+        act="${1:-}"; shift || true
+        case "$act" in
+          validate) cmd_server_config_validate "$@" ;;
+          *) JSON=1; _json_fail UNSUPPORTED "server config ${act:-?} 未实现" "null" 3 ;;
+        esac ;;
       node)
         act="${1:-}"; shift || true
         case "$act" in
           remove) cmd_server_node_remove "$@" ;;
           create) cmd_server_node_create "$@" ;;
+          export) cmd_server_node_export "$@" ;;
           *) JSON=1; _json_fail UNSUPPORTED "server node ${act:-?} 未实现" "null" 3 ;;
         esac ;;
       *) JSON=1; _json_fail UNSUPPORTED "server ${sub:-?} 未实现" "null" 3 ;;
