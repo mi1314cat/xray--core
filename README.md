@@ -1,5 +1,9 @@
 # X-Panel — Xray 服务端 / 客户端面板
 
+> 📚 文档索引：[PROJECT](docs/PROJECT.md)（定位 / 目录 / 安装 / 版本分支 / 测试）·
+> [PCC-INTEGRATION](docs/PCC-INTEGRATION.md)（kctl 命令面与 JSON 契约 / 退出码 / 部署与受管判定）·
+> [MAINTAINER](docs/MAINTAINER.md)（改哪、跑什么、怎么验 / 已知坑）
+
 个人 Xray 核心管理面板：**服务端节点管理 + 客户端配置生成 + 分享**。
 两端内核都用 [XTLS/Xray-core](https://github.com/XTLS/Xray-core)，服务端配置格式是 Xray 自己的 JSON。
 
