@@ -797,7 +797,26 @@ print("OK\t" + json.dumps({"kernel": "xray", "node": node,
       else
         local vsh="$ROOT/conf/verify.sh" rout rrc
         if [[ ! -f "$vsh" ]]; then
-          echo "[警告] 没有 conf/verify.sh, 跳过加载 (片段已写入)" >&2
+          # 老安装（或精简安装）里没有 conf/verify.sh —— 但它仍然是**受管安装**：
+          # 只写片段不重启，等于"建了但没生效"，用户看到的是"节点在哪"。
+          # 所以直接走最朴素的重启，再做端口复核；失败如实报错，不假装成功。
+          echo "[提示] 没有 conf/verify.sh：直接 systemctl restart xrayls" >&2
+          if systemctl restart xrayls 2>/dev/null && \
+             [[ "$(systemctl is-active xrayls 2>/dev/null | tr -d '[:space:]')" == "active" ]]; then
+            local _w=2 _i
+            for _i in $(seq 1 20); do
+              _kctl_port_probe "$_port" "$_kind"; _w=$?
+              (( _w == 0 )) && break
+              (( _w == 1 )) && { sleep 0.5; continue; }
+              break
+            done
+            if (( _w == 1 )); then
+              _json_fail INTERNAL "节点已写入、xrayls 已重启，但端口 $_port/$_kind 未监听（内核拒绝了该片段？）" "null" 1
+            fi
+            _service="restarted"
+          else
+            _json_fail INTERNAL "节点已写入，但 xrayls 重启失败（片段未生效）" "null" 1
+          fi
         else
           # ★ 落文件而不是 $(...) 捕获: verify.sh 在"无单元"时会 nohup 拉起内核,
           #   后台子进程会继承命令替换的管道 → 父进程一直等管道关闭 (实测挂死)。
