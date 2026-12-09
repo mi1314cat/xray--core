@@ -444,7 +444,12 @@ def share_target(n, meta=None):
       · 元数据端口与片段端口不一致 (换了端口没重建分享元数据)
     """
     meta = meta or {}
-    host = str(meta.get("host") or n.get("sni") or "").strip()
+    # ★ REALITY 的 sni 是**伪装目标** (grafana.com 这类别人的站点), 永远不是
+    #   本机地址 —— 拿它当 host 就是端到端报告 §7 F-4 那条缺陷。所以只有
+    #   非 REALITY 节点才允许把 sni 当对外地址兜底 (老元数据里可能没有 host)。
+    host = str(meta.get("host") or "").strip()
+    if not host and str(n.get("security") or "").lower() != "reality":
+        host = str(n.get("sni") or "").strip()
     tier = str(meta.get("tier") or "").strip().lower()
     node_port = n.get("port")
     meta_port = meta.get("port")

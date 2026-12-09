@@ -82,6 +82,22 @@ _need_val() { # <选项> <该选项后还剩几个参数> <值>
   JSON=1; _json_fail INVALID_ARGUMENT "$1 需要一个值" "null" 2
 }
 
+# 域名校验（server node set-endpoint 用）：只收**域名形态**。
+# 拒绝 scheme / 路径 / 端口 / 空白 / 下划线 / IPv4 字面量 —— Argo 传的是隧道域名，
+# 把 IP 也放进来会让"过 CDN"和"直连"两种意图混在一起，事后无从分辨。
+# 正则只允许字母数字、连字符与点，且首尾标签必须是字母数字。
+_kctl_domain_ok() { # <域名>
+  local d="${1:-}" lbl
+  [[ -n "$d" && ${#d} -le 253 ]] || return 1
+  [[ "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] || return 1
+  [[ "$d" =~ ^[0-9.]+$ ]] && return 1        # IPv4 字面量
+  local IFS=.
+  for lbl in $d; do
+    [[ -n "$lbl" && ${#lbl} -le 63 ]] || return 1
+  done
+  return 0
+}
+
 # ------------------------------------------------------------------ 路径发现
 _script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -289,6 +305,17 @@ print(json.dumps({
                            if b(eok) else
                            {"supported": False,
                             "reason": "服务端 conf/ 目录不存在（未安装）"}),
+    # set-endpoint：只改"客户端看到的东西"（分享链接 / 客户端产物 / 分享元数据），
+    # **绝不写 conf/<tag>.json**。支持度按实况报：conf/ 在即可（纯读片段判节点是否存在）。
+    # 节点没有客户端产物 / 是 UDP-QUIC / 是 REALITY 时如实回 UNSUPPORTED(3)。
+    "server.node.set-endpoint": ({"supported": True, "since": 2, "json": True,
+                                  "writes": ["share_link", "client_config", "share_meta"],
+                                  "never_writes": ["conf/<tag>.json（listener/端口/证书/私钥/REALITY 目标）"],
+                                  "backup": "<file>.bak-<ts>", "read_back_verify": True,
+                                  "idempotent": "changed:false"}
+                                 if b(eok) else
+                                 {"supported": False,
+                                  "reason": "服务端 conf/ 目录不存在（未安装）"}),
     "service.control":    {"supported": True, "since": 1},
   },
   "prefix": {"server": "X_SERVER_NAME", "client": "由 xbd subs.json 的 prefix 提供"},
@@ -764,6 +791,873 @@ PY
     not_found) JSON=1; _json_fail NOT_FOUND "$msg" "$data" 4 ;;
     *)         JSON=1; _json_fail INTERNAL "${msg:-导出失败}" "${data:-null}" 1 ;;
   esac
+}
+
+# ------------------------------------------------- server node set-endpoint
+# `kctl.sh server node set-endpoint --name <tag> --server <域名> [--sni <域名>]
+#                                  [--port <1024-65535>] --json`
+#
+# 调用方是 Argo（handoff/design-2026-12-09/ARGO-KERNEL-ATTACH.md §3）：它要把节点的
+# 对外地址改到自己的隧道域名上，但**不碰内核配置** —— 本命令改的是"客户端看到的东西"：
+#   ① 分享元数据 out/share/<tag>.json（host/port/sni；订阅载荷就是按它重建的）
+#   ② 客户端产物   out/<tag>.yaml、out/*-client-*.yaml、out/*-client-*.json
+#   ③ 分享链接     out/*-share-*.txt
+#
+# ★ 绝不写 conf/<tag>.json：那里是服务端 listener、监听端口、证书、私钥与 REALITY
+#   的握手目标。改它 = 把正在跑的入站改坏。自测用 sha256 前后比对钉住这一条。
+# ★ 每个被改的文件先落 <file>.bak-<ts>；写后**读回校验**（再跑一次改写必须 no-op
+#   且能读出目标值），校验不过按备份整体还原并回 INTERNAL —— 不能让调用方以为改成了。
+# ★ 幂等：新值与产物里的旧值一致 → 一个字节都不写，changed=false。
+#
+# 退出码：0 OK / 2 参数 / 3 不支持（UDP-QUIC、REALITY、无客户端产物）/
+#         4 节点不存在（data.available 列出可用节点名）/ 1 内部
+cmd_server_node_set_endpoint() {
+  local name="" server="" sni="" port=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name|--tag) _need_val "$1" "$#" "${2:-}"; name="$2";   shift 2 ;;
+      --server)     _need_val "$1" "$#" "${2:-}"; server="$2"; shift 2 ;;
+      --sni)        _need_val "$1" "$#" "${2:-}"; sni="$2";    shift 2 ;;
+      --port)       _need_val "$1" "$#" "${2:-}"; port="$2";   shift 2 ;;
+      --json)       JSON=1; shift ;;
+      *) JSON=1; _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2 ;;
+    esac
+  done
+  [[ -n "$name" ]] || { JSON=1; _json_fail INVALID_ARGUMENT "必须给 --name" "null" 2; }
+  case "$name" in
+    */*|.*) JSON=1; _json_fail INVALID_ARGUMENT "--name 不接受路径或隐藏文件: $name" "null" 2 ;;
+  esac
+  [[ -n "$server" ]] || { JSON=1; _json_fail INVALID_ARGUMENT "必须给 --server" "null" 2; }
+  _kctl_domain_ok "$server" || {
+    JSON=1; _json_fail INVALID_ARGUMENT \
+      "--server 必须是域名形态（不含 scheme/路径/端口，也不是 IP）: $server" "null" 2; }
+  server="$(printf '%s' "$server" | tr 'A-Z' 'a-z')"
+  if [[ -n "$sni" ]]; then
+    _kctl_domain_ok "$sni" || {
+      JSON=1; _json_fail INVALID_ARGUMENT \
+        "--sni 必须是域名形态（不含 scheme/路径/端口，也不是 IP）: $sni" "null" 2; }
+    sni="$(printf '%s' "$sni" | tr 'A-Z' 'a-z')"
+  else
+    sni="$server"      # 走 CDN 时 SNI 就是隧道域名；Argo 两个都传，缺省按 server 走
+  fi
+  if [[ -n "$port" ]]; then
+    [[ "$port" =~ ^[0-9]+$ ]] \
+      || { JSON=1; _json_fail INVALID_ARGUMENT "--port 必须是数字: $port" "null" 2; }
+    port=$(( 10#$port ))
+    # 端口范围 1024-65535；**443 是唯一例外** —— Argo 契约里的默认值就是
+    # --port 443（ARGO-KERNEL-ATTACH.md §3），过 CDN 的客户端只连 HTTPS。
+    # 如果这里把 443 也拒掉，Argo 的 attach 每次都会 2，命令等于不可用。
+    if [[ "$port" -ne 443 ]] && (( port < 1024 || port > 65535 )); then
+      JSON=1; _json_fail INVALID_ARGUMENT "--port 范围 1024-65535（CDN 例外 443）: $port" "null" 2
+    fi
+  fi
+  [[ -d "$ROOT/conf" ]] || {
+    JSON=1; _json_fail UNSUPPORTED "服务端未安装（缺少 conf/ 目录）" "null" 3; }
+
+  local out share st="" msg="" data=""
+  out="${XRAY_OUT_DIR:-$ROOT/out}"
+  share="${XRAY_SHARE_DIR:-$out/share}"
+  # 引擎放在 heredoc 里：kctl.sh 是**单文件适配层**，不引入新分发文件
+  # （conf/lib/ 由面板按清单取，新增文件漏同步会让装好的机器上直接没有它）。
+  IFS=$'\t' read -r st msg data < <(python3 - "$ROOT" "$ROOT/conf" "$out" "$share" \
+      "$name" "$server" "$sni" "${port:-0}" <<'PY'
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""内核侧 set-endpoint 引擎（内嵌在 kctl.sh 的 heredoc 里执行）。
+
+契约（Argo 调用方，见 handoff/design-2026-12-09/ARGO-KERNEL-ATTACH.md）：
+
+    kctl.sh server node set-endpoint --name <节点> --server <域名> \
+             [--sni <域名>] [--port 443] --json
+
+本引擎只做**客户端可见地址**的一处变更：
+  · 分享链接 out/*_share-*.txt / out/sb_share-*.txt 等；
+  · 客户端配置产物 out/*_client* / out/<tag>.yaml / out/sb_client-*.json 等；
+  · 节点元数据里的 host/sni/port（如 xray 的 out/share/<tag>.json）。
+**绝不写服务端片段**：listener / 监听端口 / 证书 / 私钥 / reality 目标一个字都不碰。
+
+安全与可验证性（不是口号，是下面代码在做的事）：
+  1. 每个被改的文件先落 <file>.bak-<ts>；
+  2. 写前先"演练"一遍（解析不了就一个字节都不写）；
+  3. 写后**读回校验**：再跑一次同样的改写必须是 no-op，且能读出目标 server/port/sni；
+  4. 校验失败按备份整体还原并回 INTERNAL —— 绝不让调用方以为改成功了。
+  5. 幂等：新值与产物里的旧值一致 → 不写任何文件，changed=false。
+"""
+
+import base64
+import binascii
+import glob
+import json
+import os
+import re
+import shutil
+import sys
+import time
+
+KERNEL = "xray"
+ROOT, CONF, OUT, SHARE = sys.argv[1:5]
+NAME, SERVER, SNI = sys.argv[5:8]
+WANT_PORT = int(sys.argv[8] or 0)
+TS = time.strftime("%Y%m%d-%H%M%S")
+
+PORT = WANT_PORT              # 0 = 沿用产物里的旧端口（读不到才退 443）
+OLD = {"host": None, "port": None, "sni": None}
+FOLLOW = set()                # "跟随端点"的 Host 头白名单：旧 server / 旧 sni / 新 server
+NOTES = []                    # 明确没动的东西（如上下行分离的下行腿）
+
+# ================================================================== xray 适配层
+def list_nodes():
+    names = []
+    for p in sorted(glob.glob(os.path.join(CONF, "*.json"))):
+        b = os.path.basename(p)[:-5]
+        if not b.startswith("00-"):
+            names.append(b)
+    return names
+
+
+def fragment_path(name):
+    p = os.path.join(CONF, name + ".json")
+    return p if os.path.isfile(p) else None
+
+
+def fragment_info(path, name):
+    """读片段只为两件事：这个节点能不能改（协议/安全层）+ config 路径。**永不写它**。"""
+    cfg = os.path.abspath(path)
+    try:
+        doc = json.loads(read(path))
+    except (OSError, ValueError) as e:
+        done("internal", "节点片段读不出来: %s" % e,
+             {"kernel": KERNEL, "node": name, "config": cfg})
+    ib = None
+    for x in (doc.get("inbounds") or []):
+        if isinstance(x, dict) and not str(x.get("tag") or "").endswith("-front"):
+            ib = x
+            break
+    if ib is None:
+        for x in (doc.get("inbounds") or []):
+            if isinstance(x, dict):
+                ib = x
+                break
+    ib = ib or {}
+    proto = str(ib.get("protocol") or "").lower()
+    ss = ib.get("streamSettings")
+    security = str((ss or {}).get("security") or "").lower() if isinstance(ss, dict) else ""
+    data = {"protocol": proto, "security": security, "config": cfg}
+    if proto in ("hysteria", "hysteria2", "tuic"):
+        data["reason"] = "UDP/QUIC 不能走 CDN（Argo 层已拒 hysteria2）"
+        done("unsupported", "节点 %s 是 %s（UDP/QUIC），不能走 CDN —— 本命令不处理"
+             % (name, proto), data)
+    if security == "reality":
+        data["reason"] = "REALITY 的 sni 是伪装站握手目标，改成 CDN 域名会让连接必坏"
+        done("unsupported", "节点 %s 是 REALITY：那里的 sni 是握手目标，不能改成 CDN 域名" % name,
+             data)
+    return data
+
+
+def artifacts(name):
+    """节点 → [(kind, path, tag)]。xray 没有聚合产物，tag 恒为 None。"""
+    found = []
+    seen = set()
+
+    def add(kind, path):
+        p = os.path.abspath(path)
+        if p in seen or not os.path.isfile(p):
+            return
+        seen.add(p)
+        found.append((kind, p, None))
+
+    # ① 分享元数据：对外地址（host/port/sni）的真源，订阅载荷就是按它重建的
+    add("share_meta", os.path.join(SHARE, name + ".json"))
+    # ② 以 tag 命名的产物（预置/部署路径）
+    add("client_yaml", os.path.join(OUT, name + ".yaml"))
+    add("client_json", os.path.join(OUT, name + ".json"))
+    # ③ 旧协议脚本的编号产物：
+    #    REALITY-01  → REALITY-share-01.txt / REALITY-client-01.yaml / REALITY-01.json
+    #    vless-xhttp01 → vless-xhttp_share-01.txt / vless-xhttp_client-01.json
+    m = re.match(r"^(.*?)(\d+)$", name)
+    if m:
+        stem = m.group(1).rstrip("-_")
+        num = m.group(2)
+        if stem:
+            for sep in ("-", "_"):
+                add("link", os.path.join(OUT, "%s%sshare-%s.txt" % (stem, sep, num)))
+                add("client_yaml", os.path.join(OUT, "%s%sclient-%s.yaml" % (stem, sep, num)))
+                add("client_json", os.path.join(OUT, "%s%sclient-%s.json" % (stem, sep, num)))
+                add("client_json", os.path.join(OUT, "%s%s%s.json" % (stem, sep, num)))
+    return found
+
+
+# ================================================================== 通用工具
+def done(status, message, data):
+    """一行 TAB 分隔结果，交给 kctl.sh 翻译成 schema 1 信封与退出码。"""
+    msg = re.sub(r"[\t\r\n]+", " ", str(message or ""))[:400]
+    sys.stdout.write("\t".join([status, msg, json.dumps(data, ensure_ascii=False)]) + "\n")
+    raise SystemExit(0)
+
+
+def read(path):
+    with open(path, "r", encoding="utf-8", errors="surrogateescape") as fh:
+        return fh.read()
+
+
+def port_val(v):
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, int):
+        return v
+    s = str(v).strip()
+    return int(s) if s.isdigit() else None
+
+
+def indent_of(text, default=2):
+    for line in text.splitlines():
+        m = re.match(r"^(\s+)\S", line)
+        if m:
+            return len(m.group(1))
+    return default
+
+
+def b64_decode_tolerant(s):
+    s = re.sub(r"\s+", "", s or "")
+    s = s.replace("-", "+").replace("_", "/")
+    s += "=" * (-len(s) % 4)
+    try:
+        return base64.b64decode(s)
+    except (binascii.Error, ValueError):
+        return b""
+
+
+# ------------------------------------------------------------------ 地址/链接解析
+def split_hostport(hp):
+    """host:port → (host, port|None)；IPv6 带方括号与裸 IPv6 都认。"""
+    hp = hp or ""
+    if hp.startswith("["):
+        j = hp.find("]")
+        if j < 0:
+            return hp, None
+        h, rest = hp[1:j], hp[j + 1:]
+        p = rest[1:] if rest.startswith(":") and rest[1:].isdigit() else ""
+        return h, (int(p) if p else None)
+    if hp.count(":") > 1:                      # 裸 IPv6（无端口）
+        return hp, None
+    h, sep, p = hp.rpartition(":")
+    if sep and p.isdigit():
+        return h, int(p)
+    return hp, None
+
+
+SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.\-]*)://(.*)$", re.S)
+
+
+def parse_link(line):
+    s = (line or "").strip()
+    m = SCHEME_RE.match(s)
+    if not m:
+        return None
+    scheme, rest = m.group(1), m.group(2)
+    body = rest.split("#", 1)[0]
+    frag = rest[len(body):]
+    if scheme.lower() == "vmess":
+        try:
+            obj = json.loads(b64_decode_tolerant(body))
+        except (ValueError, UnicodeDecodeError):
+            return None
+        if not isinstance(obj, dict):
+            return None
+        return {"kind": "vmess", "scheme": scheme, "obj": obj, "frag": frag}
+    base, qsep, query = body.partition("?")
+    at = base.rfind("@")
+    if at < 0:
+        return None
+    return {"kind": "uri", "scheme": scheme, "userinfo": base[:at + 1],
+            "hostport": base[at + 1:], "query": query, "qsep": qsep, "frag": frag}
+
+
+def link_parts(line):
+    """→ (host, port, sni)，供旧值嗅探与读回校验。"""
+    info = parse_link(line)
+    if not info:
+        return None, None, None
+    if info["kind"] == "vmess":
+        obj = info["obj"]
+        return (obj.get("add") or None, port_val(obj.get("port")),
+                obj.get("sni") or None)
+    host, port = split_hostport(info["hostport"])
+    sni = None
+    for part in (info["query"] or "").split("&"):
+        k, _, v = part.partition("=")
+        if k.lower() in ("sni", "peer", "servername", "server_name") and v:
+            sni = v
+            break
+    return host or None, port, sni
+
+
+# ------------------------------------------------------------------ 读旧端点
+Y_SERVER = re.compile(r"^(\s*)(server):\s*(\S+)\s*$")
+Y_PORT = re.compile(r"^(\s*)port:\s*(\d+)\s*$")
+Y_SNI = re.compile(r"^(\s*)(servername|sni):\s*(\S*)\s*$")
+Y_HOST = re.compile(r"^(\s*)([Hh]ost):\s*(\S+)\s*$")
+
+
+def _unquote(v):
+    v = (v or "").strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        return v[1:-1], v[0]
+    return v, ""
+
+
+def sniff_share_meta(text):
+    doc = json.loads(text)
+    if not isinstance(doc, dict):
+        return None, None, None
+    host = doc.get("host") if isinstance(doc.get("host"), str) else None
+    return host or None, port_val(doc.get("port")), (doc.get("sni") or None)
+
+
+def sniff_client_json(text, tag=None):
+    doc = json.loads(text)
+    host = port = sni = None
+    obs = doc.get("outbounds") if isinstance(doc, dict) else None
+    if not isinstance(obs, list):
+        obs = [doc] if isinstance(doc, dict) else []
+    for ob in obs:
+        if not isinstance(ob, dict):
+            continue
+        if tag is not None and str(ob.get("tag") or "") != tag:
+            continue
+        st = ob.get("settings")
+        if isinstance(st, dict):
+            for key in ("vnext", "servers"):
+                for v in st.get(key) or []:
+                    if not isinstance(v, dict):
+                        continue
+                    if host is None and isinstance(v.get("address"), str):
+                        host = v["address"]
+                    if port is None:
+                        port = port_val(v.get("port"))
+        if host is None and isinstance(ob.get("server"), str):
+            host = ob["server"]
+        if port is None and "server_port" in ob:
+            port = port_val(ob.get("server_port"))
+        ss = ob.get("streamSettings")
+        if isinstance(ss, dict):
+            tl = ss.get("tlsSettings")
+            if sni is None and isinstance(tl, dict) and isinstance(tl.get("serverName"), str):
+                sni = tl["serverName"]
+        tl2 = ob.get("tls")
+        if isinstance(tl2, dict):
+            if sni is None and isinstance(tl2.get("server_name"), str):
+                sni = tl2["server_name"]
+        tr = ob.get("transport")
+        if sni is None and isinstance(tr, dict) and isinstance(tr.get("headers"), dict):
+            hd = tr["headers"]
+            for hk in hd:
+                if str(hk).lower() == "host" and isinstance(hd[hk], str):
+                    sni = hd[hk]
+    return host, port, sni
+
+
+def sniff_client_yaml(text, tag=None):
+    host = port = sni = None
+    inblk = tag is None
+    base_indent = None
+    name_re = re.compile(r"^(\s*)-\s+name:\s*(.+?)\s*$")
+    plain_name_re = re.compile(r"^(\s*)name:\s*(.+?)\s*$")
+    for line in text.splitlines():
+        raw = line.rstrip("\r\n")
+        if tag is not None:
+            m = name_re.match(raw) or plain_name_re.match(raw)
+            if m:
+                base_indent = len(m.group(1))
+                inblk = tag in m.group(2)
+                continue
+            if not inblk:
+                continue
+            if raw.strip():
+                lead = len(raw) - len(raw.lstrip())
+                if base_indent is not None and lead <= base_indent \
+                        and not raw.lstrip().startswith("-"):
+                    inblk = False
+                    continue
+        m = Y_SERVER.match(raw)
+        if m and host is None:
+            host = _unquote(m.group(3))[0] or None
+            continue
+        m = Y_PORT.match(raw)
+        if m and port is None:
+            port = int(m.group(2))
+            continue
+        m = Y_SNI.match(raw)
+        if m and sni is None:
+            sni = _unquote(m.group(3))[0] or None
+            continue
+    return host, port, sni
+
+
+def sniff_link(text, tag=None):
+    for line in text.splitlines():
+        if tag is not None and tag not in line:
+            continue
+        h, p, s = link_parts(line)
+        if h:
+            return h, p, s
+    return None, None, None
+
+
+def sniff(kind, text, tag=None):
+    try:
+        if kind == "share_meta":
+            return sniff_share_meta(text)
+        if kind in ("client_json", "agg_json"):
+            return sniff_client_json(text, tag)
+        if kind in ("client_yaml", "agg_yaml"):
+            return sniff_client_yaml(text, tag)
+        if kind in ("link", "agg_link"):
+            return sniff_link(text, tag)
+    except Exception:                       # noqa: BLE001  产物坏 → 当作嗅不到
+        return None, None, None
+    return None, None, None
+
+
+# ------------------------------------------------------------------ 改写：链接
+def _hostport_str(host, port, had_port):
+    h = "[%s]" % host if ":" in host else host
+    if port is None:
+        return h
+    if not had_port and port == 443:
+        return h                           # 原本没写端口且默认 443 → 不硬加
+    return "%s:%d" % (h, port)
+
+
+def patch_link(text, follow, tag=None):
+    out = []
+    ch = False
+    for line in text.splitlines(keepends=True):
+        if tag is not None and tag not in line:
+            out.append(line)
+            continue
+        nl = "\n" if line.endswith("\n") else ""
+        info = parse_link(line)
+        if not info:
+            out.append(line)
+            continue
+        if info["kind"] == "vmess":
+            obj = info["obj"]
+            if obj.get("add") != SERVER:
+                obj["add"] = SERVER
+                ch = True
+            if "port" in obj and port_val(obj.get("port")) != PORT:
+                obj["port"] = PORT if isinstance(obj.get("port"), int) else str(PORT)
+                ch = True
+            if isinstance(obj.get("sni"), str) and obj.get("sni") and obj["sni"] != SNI:
+                obj["sni"] = SNI
+                ch = True
+            if isinstance(obj.get("host"), str) and obj["host"] in follow \
+                    and obj["host"] != SERVER:
+                obj["host"] = SERVER
+                ch = True
+            enc = base64.b64encode(
+                json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            ).decode("ascii")
+            out.append("vmess://" + enc + info["frag"] + nl)
+            continue
+        host, port = split_hostport(info["hostport"])
+        hp_new = _hostport_str(SERVER, PORT, port is not None)
+        parts = []
+        for part in (info["query"] or "").split("&"):
+            k, sep, v = part.partition("=")
+            kl = k.lower()
+            if kl in ("sni", "peer", "servername", "server_name"):
+                if v != SNI:
+                    v = SNI
+            elif kl == "host":
+                if v in follow and v != SERVER:
+                    v = SERVER
+            parts.append(k + sep + v)
+        query_new = "&".join(parts)
+        qstr = ("?" + query_new) if info["qsep"] else ""
+        newline = "%s://%s%s%s%s%s" % (info["scheme"], info["userinfo"], hp_new,
+                                       qstr, info["frag"], nl)
+        if newline != line:
+            ch = True
+        out.append(newline)
+    return "".join(out), ch
+
+
+# ------------------------------------------------------------------ 改写：JSON
+def patch_share_meta(text, follow, tag=None):
+    doc = json.loads(text)
+    if not isinstance(doc, dict):
+        return None, False
+    ch = False
+    if doc.get("host") != SERVER:
+        doc["host"] = SERVER
+        ch = True
+    if port_val(doc.get("port")) != PORT:
+        doc["port"] = PORT
+        ch = True
+    if doc.get("sni") != SNI:
+        doc["sni"] = SNI
+        ch = True
+    # host_header 只在"跟着旧端点走"时改；故意写成别的域名的 Host 头不动。
+    v = doc.get("host_header")
+    if isinstance(v, str) and v in follow and v != SERVER:
+        doc["host_header"] = SERVER
+        ch = True
+    for k in ("dl_sni", "dl_port", "dl_address", "dl_host"):
+        if k in doc:
+            NOTES.append("%s 字段（上下行分离的下行腿）按设计保持不变" % k)
+    return json.dumps(doc, ensure_ascii=False, indent=indent_of(text, 2)) + "\n", ch
+
+
+def patch_client_json_xray(text, follow, tag=None):
+    doc = json.loads(text)
+    ch = False
+    obs = doc.get("outbounds") if isinstance(doc, dict) else None
+    if not isinstance(obs, list):
+        obs = [doc] if isinstance(doc, dict) else []
+    for ob in obs:
+        if not isinstance(ob, dict):
+            continue
+        st = ob.get("settings")
+        if isinstance(st, dict):
+            for key in ("vnext", "servers"):
+                for v in st.get(key) or []:
+                    if not isinstance(v, dict):
+                        continue
+                    if v.get("address") != SERVER:
+                        v["address"] = SERVER
+                        ch = True
+                    if "port" in v and port_val(v.get("port")) != PORT:
+                        v["port"] = PORT
+                        ch = True
+        ss = ob.get("streamSettings")
+        if isinstance(ss, dict):
+            tl = ss.get("tlsSettings")
+            if isinstance(tl, dict) and "serverName" in tl and tl.get("serverName") != SNI:
+                tl["serverName"] = SNI
+                ch = True
+            for nkey in ("wsSettings", "httpSettings", "xhttpSettings", "h2Settings"):
+                blk = ss.get(nkey)
+                if not isinstance(blk, dict):
+                    continue
+                if isinstance(blk.get("host"), str) and blk["host"] in follow \
+                        and blk["host"] != SERVER:
+                    blk["host"] = SERVER
+                    ch = True
+                hd = blk.get("headers")
+                if isinstance(hd, dict):
+                    for hk in list(hd):
+                        if str(hk).lower() == "host" and isinstance(hd[hk], str) \
+                                and hd[hk] in follow and hd[hk] != SERVER:
+                            hd[hk] = SERVER
+                            ch = True
+    # realitySettings 一个字都不碰：那里的 serverName 是伪装站握手目标。
+    return json.dumps(doc, ensure_ascii=False, indent=indent_of(text)) + "\n", ch
+
+
+def patch_client_json_sb(text, follow, tag=None):
+    doc = json.loads(text)
+    ch = False
+    obs = doc.get("outbounds") if isinstance(doc, dict) else None
+    for ob in obs or []:
+        if not isinstance(ob, dict):
+            continue
+        if tag is not None and str(ob.get("tag") or "") != tag:
+            continue
+        if isinstance(ob.get("server"), str) and ob["server"] != SERVER:
+            ob["server"] = SERVER
+            ch = True
+        if "server_port" in ob and port_val(ob.get("server_port")) != PORT:
+            ob["server_port"] = PORT
+            ch = True
+        tls = ob.get("tls")
+        if isinstance(tls, dict):
+            if isinstance(tls.get("server_name"), str) and tls["server_name"] != SNI:
+                tls["server_name"] = SNI
+                ch = True
+            # reality 已在节点层拒掉；这里再兜一层，绝不动 handshake。
+        tr = ob.get("transport")
+        if isinstance(tr, dict):
+            hd = tr.get("headers")
+            if isinstance(hd, dict):
+                for hk in list(hd):
+                    if str(hk).lower() == "host" and isinstance(hd[hk], str) \
+                            and hd[hk] in follow and hd[hk] != SERVER:
+                        hd[hk] = SERVER
+                        ch = True
+            if isinstance(tr.get("host"), str) and tr["host"] in follow \
+                    and tr["host"] != SERVER:
+                tr["host"] = SERVER
+                ch = True
+    return json.dumps(doc, ensure_ascii=False, indent=indent_of(text)) + "\n", ch
+
+
+# ------------------------------------------------------------------ 改写：YAML
+def _patch_yaml_lines(lines, follow, i0=None):
+    ch = False
+    for i, line in enumerate(lines):
+        if i0 is not None and i < i0:
+            continue
+        raw = line.rstrip("\r\n")
+        m = Y_SERVER.match(raw)
+        if m:
+            val, q = _unquote(m.group(3))
+            if val != SERVER:
+                lines[i] = "%s%s: %s%s%s\n" % (m.group(1), m.group(2), q, SERVER, q)
+                ch = True
+            continue
+        m = Y_PORT.match(raw)
+        if m:
+            if int(m.group(2)) != PORT:
+                lines[i] = "%sport: %d\n" % (m.group(1), PORT)
+                ch = True
+            continue
+        m = Y_SNI.match(raw)
+        if m:
+            val, q = _unquote(m.group(3))
+            if val != SNI:
+                lines[i] = "%s%s: %s%s%s\n" % (m.group(1), m.group(2), q, SNI, q)
+                ch = True
+            continue
+        m = Y_HOST.match(raw)
+        if m:
+            val, q = _unquote(m.group(3))
+            if val in follow and val != SERVER:
+                lines[i] = "%s%s: %s%s%s\n" % (m.group(1), m.group(2), q, SERVER, q)
+                ch = True
+    return ch
+
+
+def patch_client_yaml(text, follow, tag=None):
+    """单节点 mihomo YAML：整个文件只有自己一个 proxy，直接全量改。"""
+    if tag is None:
+        lines = text.splitlines(keepends=True)
+        ch = _patch_yaml_lines(lines, follow)
+        return "".join(lines), ch
+    # 合并 YAML：只改 name 里含 tag 的那个 proxy 块
+    lines = text.splitlines(keepends=True)
+    ch = False
+    name_re = re.compile(r"^(\s*)-\s+name:\s*(.+?)\s*$")
+    plain_name_re = re.compile(r"^(\s*)name:\s*(.+?)\s*$")
+    inblk = False
+    base_indent = None
+    i = 0
+    while i < len(lines):
+        raw = lines[i].rstrip("\r\n")
+        m = name_re.match(raw) or plain_name_re.match(raw)
+        if m:
+            base_indent = len(m.group(1))
+            inblk = tag in m.group(2)
+            i += 1
+            continue
+        if not inblk:
+            i += 1
+            continue
+        if raw.strip():
+            lead = len(raw) - len(raw.lstrip())
+            if base_indent is not None and lead <= base_indent \
+                    and not raw.lstrip().startswith("-"):
+                inblk = False
+                i += 1
+                continue
+        sub = [lines[i]]
+        if _patch_yaml_lines(sub, follow):
+            lines[i] = sub[0]
+            ch = True
+        i += 1
+    return "".join(lines), ch
+
+
+PATCHERS = {
+    "share_meta": patch_share_meta,
+    "client_json": None,        # 按内核在下面钉死（xray 形态 / sing-box 形态）
+    "client_yaml": patch_client_yaml,
+    "link": patch_link,
+    "agg_json": patch_client_json_sb,
+    "agg_yaml": patch_client_yaml,
+    "agg_link": patch_link,
+}
+PATCHERS["client_json"] = patch_client_json_xray if KERNEL == "xray" else patch_client_json_sb
+
+CATEGORY = {
+    "share_meta": "share_meta",
+    "client_json": "client_config",
+    "client_yaml": "client_config",
+    "agg_json": "client_config",
+    "agg_yaml": "client_config",
+    "link": "share_link",
+    "agg_link": "share_link",
+}
+CAT_ORDER = ["client_config", "share_link", "share_meta"]
+
+
+# ------------------------------------------------------------------ 备份 / 写盘
+def backup(path):
+    bak = "%s.bak-%s" % (path, TS)
+    if not os.path.exists(bak):
+        shutil.copy2(path, bak)
+    return bak
+
+
+def write(path, text):
+    tmp = "%s.setep.tmp" % path
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def restore(path, bak):
+    try:
+        shutil.copy2(bak, path)
+        return True
+    except OSError:
+        return False
+
+
+# ================================================================== 主流程
+def main():
+    global PORT
+    frag = fragment_path(NAME)
+    if not frag:
+        names = list_nodes()
+        done("not_found",
+             "找不到节点 %s（%s 下没有同名片段）" % (NAME, CONF),
+             {"kernel": KERNEL, "name": NAME, "searched": os.path.abspath(CONF),
+              "available": names[:200], "available_count": len(names)})
+
+    info = fragment_info(frag, NAME)          # 可能直接 done(unsupported/internal)
+    protocol = info.get("protocol") or ""
+    cfg = os.path.abspath(frag)
+
+    arts = artifacts(NAME)
+    if not arts:
+        done("unsupported",
+             "节点 %s 没有可回写的客户端产物（%s 下没有它的分享链接 / 客户端配置 / 分享元数据）"
+             % (NAME, OUT),
+             {"kernel": KERNEL, "node": NAME, "config": cfg, "protocol": protocol,
+              "reason": "这个节点没有可回写的客户端产物"})
+
+    # ---- ① 全部读进来；读不了就一个字节都不写
+    texts = {}
+    for kind, path, tag in arts:
+        try:
+            texts[path] = read(path)
+        except OSError as e:
+            done("internal", "客户端产物读不出来: %s" % e,
+                 {"kernel": KERNEL, "node": NAME, "file": os.path.abspath(path)})
+
+    # ---- ② 嗅旧端点（只信单节点产物；聚合文件里别的节点不能当成本节点的旧值）
+    for kind, path, tag in arts:
+        if kind.startswith("agg_"):
+            continue
+        h, p, s = sniff(kind, texts[path])
+        if OLD["host"] is None and h:
+            OLD["host"] = h
+        if OLD["port"] is None and p:
+            OLD["port"] = p
+        if OLD["sni"] is None and s:
+            OLD["sni"] = s
+    if WANT_PORT == 0:
+        PORT = OLD["port"] or 443
+    if not OLD["host"] and OLD["port"] is None:
+        done("unsupported",
+             "节点 %s 的客户端产物里没有任何可回写的地址字段（server/port/sni）" % NAME,
+             {"kernel": KERNEL, "node": NAME, "config": cfg, "protocol": protocol,
+              "reason": "这个节点没有可回写的客户端产物"})
+    FOLLOW.update(x for x in (OLD["host"], OLD["sni"], SERVER) if x)
+
+    # ---- ③ 演练：解析不了的产品直接报 INTERNAL，不动任何文件
+    planned = []
+    for kind, path, tag in arts:
+        fn = PATCHERS[kind]
+        try:
+            new, ch = fn(texts[path], FOLLOW, tag)
+        except Exception as e:                 # noqa: BLE001
+            done("internal", "客户端产物格式异常，拒绝改写: %s (%s)"
+                 % (os.path.basename(path), e),
+                 {"kernel": KERNEL, "node": NAME, "file": os.path.abspath(path)})
+        if new is None:
+            done("internal", "客户端产物格式异常，拒绝改写: %s" % os.path.basename(path),
+                 {"kernel": KERNEL, "node": NAME, "file": os.path.abspath(path)})
+        if ch:
+            planned.append((kind, path, tag, new))
+
+    if not planned:
+        done("ok", "endpoint already set", {
+            "kernel": KERNEL, "node": NAME, "server": SERVER, "sni": SNI,
+            "port": PORT, "changed": False, "updated": [], "files": [],
+            "backups": [], "config": cfg, "protocol": protocol,
+            "notes": NOTES[:8] + ["新值与产物里的旧值一致，未写任何文件"],
+        })
+
+    # ---- ④ 备份 + 写 + 读回校验（失败整体还原）
+    written = []
+    for kind, path, tag, new in planned:
+        try:
+            bak = backup(path)
+            write(path, new)
+        except OSError as e:
+            for p2, b2 in written:
+                restore(p2, b2)
+            done("internal", "写盘失败，已还原: %s (%s)" % (os.path.basename(path), e),
+                 {"kernel": KERNEL, "node": NAME, "file": os.path.abspath(path)})
+        written.append((path, bak))
+
+    bad = []
+    for kind, path, tag, _ in planned:
+        try:
+            cur = read(path)
+            new2, ch2 = PATCHERS[kind](cur, FOLLOW, tag)
+        except Exception as e:                 # noqa: BLE001
+            bad.append("%s: 读回失败 %s" % (os.path.basename(path), e))
+            continue
+        if ch2:
+            bad.append("%s: 读回后仍与目标值不一致" % os.path.basename(path))
+            continue
+        h, p, s = sniff(kind, cur, tag)
+        if h != SERVER:
+            bad.append("%s: 读回的 server=%r（期望 %r）" % (os.path.basename(path), h, SERVER))
+        elif p is None and PORT != 443:
+            bad.append("%s: 读不回端口（期望 %d）" % (os.path.basename(path), PORT))
+        elif p is not None and p != PORT:
+            bad.append("%s: 读回的 port=%r（期望 %d）" % (os.path.basename(path), p, PORT))
+        elif s is not None and s != SNI:
+            bad.append("%s: 读回的 sni=%r（期望 %r）" % (os.path.basename(path), s, SNI))
+    if bad:
+        for path, bak in written:
+            restore(path, bak)
+        done("internal", "读回校验失败，已按备份还原: " + "；".join(bad[:3]),
+             {"kernel": KERNEL, "node": NAME, "errors": bad[:10],
+              "restored": [os.path.abspath(p) for p, _ in written]})
+
+    cats = []
+    for c in CAT_ORDER:
+        if any(CATEGORY[k] == c for k, _, _, _ in planned):
+            cats.append(c)
+    done("ok", "endpoint updated", {
+        "kernel": KERNEL, "node": NAME, "server": SERVER, "sni": SNI,
+        "port": PORT, "changed": True, "updated": cats,
+        "files": [os.path.abspath(p) for _, p, _, _ in planned],
+        "backups": [b for _, b in written],
+        "config": cfg, "protocol": protocol, "notes": NOTES[:8],
+    })
+
+
+if __name__ == "__main__":
+    main()
+PY
+)
+  case "$st" in
+    ok)          emit "$data" "${msg:-endpoint updated}" ;;
+    unsupported) JSON=1; _json_fail UNSUPPORTED "$msg" "$data" 3 ;;
+    not_found)   JSON=1; _json_fail NOT_FOUND "$msg" "$data" 4 ;;
+    invalid)     JSON=1; _json_fail INVALID_ARGUMENT "$msg" "$data" 2 ;;
+    *)           JSON=1; _json_fail INTERNAL "${msg:-回写失败}" "${data:-null}" 1 ;;
+  esac
+  return 0
 }
 
 cmd_server_node_remove() {
@@ -1257,7 +2151,31 @@ data = {
             "secret=true 的字段不回显：创建后只能从分享链接看，used_defaults 只报字段名。",
             "未给 dest/domain 时内核还会尝试 install_info.env 的 dest_server；"
             "所以 schema 不把 dest 标成 required（required_if 的 AND 语法表达不了这个 OR）。",
+            "★ dest/sni 只是 REALITY 的**伪装目标**（借证书的第三方站点），"
+            "它**永远不会**被当成节点的对外地址；对外地址取本机地址"
+            "（XRAY_PUBLIC_IP / install_info.env 的 link_ip / 网卡探测），取不到则建节点失败。",
+            "★ REALITY 的 shortId：单用户节点由内核留空（shortIds: [\"\"]）。"
+            "xray 允许空串（hex 解码成全零 sid，仍校验 REALITY 公钥），"
+            "但空 sid 只适用于单用户/单客户端 —— 多用户区分要用非空 8 位十六进制。"
+            "创建回执的 data.short_id 会如实回显，为空时 data.notes 里带这条限制。",
         ],
+        # 机器可读的两条口径（UI/PCC 不用再解析中文 notes）
+        "share_host_policy": {
+            "field": "data.public_host（创建回执）",
+            "source_order": ["调用方显式 public_host/server_addr",
+                             "TLS/nginx 档的域名",
+                             "本机地址: XRAY_PUBLIC_IP > install_info.env link_ip/PUBLIC_IP > 网卡探测"],
+            "never": "REALITY 的 dest/sni（伪装目标，不是本机地址）",
+            "unresolved": "REALITY → 建节点失败并说明怎么给地址；其它档位 → 不发布该节点链接",
+        },
+        "short_id_policy": {
+            "default": "",
+            "legal": True,
+            "meaning": "空 shortId 等价全零 sid：xray 合法（hex(\"\") 通过校验），"
+                       "REALITY 公钥仍然必须匹配",
+            "restriction": "单用户/单客户端；多用户区分需非空 8 位十六进制（<=16 位偶数）",
+            "receipt": "data.short_id（空串时 data.notes 带限制说明）",
+        },
         "kernel_version": kern_ver,
     },
 }
@@ -1622,10 +2540,16 @@ if not node:
     print("ERR\tmknode 没给出节点 tag"); sys.exit(0)
 if port is None:
     print("ERR\tmknode 没给出端口"); sys.exit(0)
-print("OK\t" + json.dumps({"kernel": "xray", "node": node,
-                           "protocol": dd.get("protocol") or "",
-                           "port": int(port),
-                           "config": os.path.abspath(cfg)}, ensure_ascii=False))
+_passthru = {}
+for _k in ("public_host", "public_host_source", "short_id", "notes"):
+    _v = dd.get(_k)
+    if _v is not None:
+        _passthru[_k] = _v
+print("OK\t" + json.dumps(dict({"kernel": "xray", "node": node,
+                               "protocol": dd.get("protocol") or "",
+                               "port": int(port),
+                               "config": os.path.abspath(cfg)}, **_passthru),
+                         ensure_ascii=False))
 ' 2>/dev/null)" || data=""
   case "$data" in
     OK$'\t'*)
@@ -1815,6 +2739,25 @@ if esec == "reality":
 elif esec == "tls" and not eff.get("cert"):
     eff["cert"] = "<auto>"
 d["effective"] = eff
+
+# ---- REALITY shortId: 如实回执, 并在为空时把限制写在回执里 ----
+# 空 shortId 在 xray 里是**合法**的 (infra/conf/transport_security.go:135-146
+# 只拦 len>16 与非十六进制; 空串 hex 解码成全零 sid, 仍校验 REALITY 公钥),
+# 单用户场景就是对的 —— 所以内核不为它编一个假 sid。代价是它不能区分多用户,
+# 这一点必须在回执里说清 (报告 §7 F-5: 以前只有一句"能用但偏弱", 没有回执)。
+if esec == "reality":
+    _sid = d.get("short_id")
+    d["short_id"] = "" if _sid is None else str(_sid)
+    if d["short_id"] == "":
+        _n = "REALITY shortId 为空串 (shortIds: [\"\"])：xray 合法 —— 解成全零 sid，"
+        _n += "仍校验 REALITY 公钥；只适用于单用户/单客户端，多用户区分要用非空 8 位十六进制 sid。"
+        _notes = [x for x in (d.get("notes") or []) if x]
+        if not any("shortId" in x for x in _notes):
+            _notes.append(_n)
+        d["notes"] = _notes
+elif d.get("short_id") is None:
+    d.pop("short_id", None)
+
 meta = {"schema": 1, "project": "xray"}
 if overridden:
     # 后写者赢: 简写覆盖了 params 的同名键 —— 回执必须说清是哪几个
@@ -2889,6 +3832,7 @@ case "$CMD" in
           remove) cmd_server_node_remove "$@" ;;
           create) cmd_server_node_create "$@" ;;
           export) cmd_server_node_export "$@" ;;
+          set-endpoint) cmd_server_node_set_endpoint "$@" ;;
           *) JSON=1; _json_fail UNSUPPORTED "server node ${act:-?} 未实现" "null" 3 ;;
         esac ;;
       *) JSON=1; _json_fail UNSUPPORTED "server ${sub:-?} 未实现" "null" 3 ;;

@@ -419,6 +419,12 @@ def proxy(node):
     if enc_unsupported(node):
         return None
 
+    # 没有对外地址 (分享元数据缺 host) 的节点在产品里没有任何意义:
+    # server 写空串会让 mihomo 拒收**整份**配置 (不是这一条不可用)。
+    # 宁可不出这份文件, 让 _why_unsupported 把原因说出来。
+    if not str(node.get("address") or "").strip():
+        return None
+
     if proto == "vmess":
         uid = (node.get("id") or node.get("uuid") or "").strip()
         if not uid:

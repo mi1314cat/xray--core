@@ -132,6 +132,45 @@ _mk_env_dest() {
     return 1
 }
 
+# ============================================================ 本机对外地址
+#
+# ★ 与上面的"伪装域名"是两个**语义相反**的字段, 必须分两个函数:
+#     dest_server / --dest = 伪装目标 (grafana.com 这类**别人的**站点)
+#     link_ip / PUBLIC_IP  = 客户端真正要连的**本机**地址
+#   以前 mknode 只把 dest 交给 deploy.py, 而没有把本机地址交出去 —— 于是
+#   REALITY 档的分享元数据里 host 落成了伪装域名, 客户端全部连到
+#   grafana.com (端到端报告 §7 F-4)。所以这里单独探一个地址传下去。
+_mk_env_addr() {
+    local f k v
+    for f in "$XRAY_BASE/install_info.env" /root/catmi/catmi.env; do
+        [[ -r "$f" ]] || continue
+        for k in link_ip PUBLIC_IP; do
+            v=$(sed -n "s/^${k}=[\"']*\([^\"'[:space:]]*\).*/\1/p" "$f" | tail -1)
+            if [[ -n "$v" ]]; then printf '%s' "$v"; return 0; fi
+        done
+    done
+    return 1
+}
+
+# 本机对外地址: 1) XRAY_PUBLIC_IP 显式指定 2) install_info.env 记录的地址
+# (交给 addr.sh 做"客户端连得上"自检) 3) 本机网卡 (排除隧道/私网/保留段)。
+# 取不到就返回空 —— 由调用方决定"报错还是提示", **绝不**拿伪装域名顶替。
+_mk_server_addr() {
+    local a="${XRAY_PUBLIC_IP:-}"
+    [[ -n "$a" ]] && { printf '%s' "$a"; return 0; }
+    local saved
+    saved=$(_mk_env_addr 2>/dev/null || true)
+    if declare -F x_public_addr >/dev/null 2>&1; then
+        # ★ 不吞 addr.sh 的 stderr: 它在 NAT/只找到私网地址时会直接告诉用户
+        #   "用 XRAY_PUBLIC_IP 指定" —— 那正是本条缺陷里最该看到的一句话。
+        a=$(x_public_addr "" "$saved" || true)
+    else
+        a="$saved"
+    fi
+    [[ -n "$a" ]] || return 1
+    printf '%s' "$a"
+}
+
 _mk_reality_dest() {
     # 优先级: --dest/--sni > --domain (调用方显式给的) > MK_REALITY_* > 本机
     # dest_server > domains.sh > 交互问。argv 永远优先于环境与探测结果。
@@ -886,13 +925,33 @@ ok = (code == "OK")
 data = None
 msg = "created"
 if ok:
+    # ---- 分享侧的两个"容易说错"的值, 如实回执 ----
+    #   public_host: 客户端**实际要连**的地址 (来自 share_meta, 不是伪装域名)
+    #   short_id   : REALITY 的 sid, 单用户建节点时是空串 —— 合法, 但要说清
+    #                它只适用于单用户 (见 kctl.sh schema 的 short_id_policy)。
+    _sm = {}
+    if share and os.path.isfile(share):
+        try:
+            with open(share, encoding="utf-8") as _fh:
+                _sm = json.load(_fh)
+        except Exception:
+            _sm = {}
     data = {"node": tag, "protocol": proto,
             "port": int(port) if port else None,
             "config": cfg,
             "share": share or None,
+            "public_host": _sm.get("host") or None,
+            "public_host_source": _sm.get("host_source") or None,
+            "short_id": (_sm.get("short_id") if "short_id" in _sm else None),
             "exists": bool(cfg) and os.path.isfile(cfg),
             "verified": verified == "1",
             "kernel": "xray"}
+    if "short_id" in _sm and _sm.get("short_id", "") == "":
+        data["notes"] = [
+            "REALITY shortId 为空串 (shortIds: [\"\"])：xray 合法 "
+            "(hex 解码成全零 sid，仍校验 REALITY 公钥)，但只适用于单用户/单客户端；"
+            "要多用户区分请用 8 位十六进制 sid 重建。"
+        ]
     if not data["exists"]:
         # "退出码 0 但文件不在" 是本项目踩过的坑 —— 不拿退出码当成功
         ok = False; code = "INTERNAL"; exitc = "1"; data = None
@@ -1111,6 +1170,10 @@ mk_run() {
     #   先 declare -F 判存在, 不能直接调。
     _mk_source cert.sh  2>/dev/null || true
     _mk_source deploy.sh 2>/dev/null || true   # 无 shell 版, 走 python
+    # addr.sh = 对外地址探测的**单一实现** (x_public_addr: 排除隧道/私网/
+    # 保留段, 默认路由网卡优先)。加载不到就退回"只认 install_info.env" ——
+    # 少了它不等于要建不出节点, 但地址来源会窄一层。
+    _mk_source addr.sh  2>/dev/null || true
 
     # 非交互: 校验 --proto/--preset/--tag 是否存在/可用。
     # ★ 放在这里 (source 了 preset.sh 之后、任何副作用之前): 协议是否存在只有
@@ -1477,6 +1540,22 @@ mk_run() {
         _o "    REALITY 会把非本协议的握手转发到 $MK_DEST:443, 借它的证书伪装。"
     fi
 
+    # ---- 本机对外地址 (客户端要连的地址) ----
+    #
+    # ★ 这是**另一个**字段, 不是上面的 MK_DEST。dest 是伪装目标 (别人的
+    #   站点), 对外地址是客户端真正要连的本机地址。以前只把 dest 交给
+    #   deploy.py, REALITY 档又没有 domain 可用, 于是分享元数据里的 host
+    #   落成了伪装域名 —— 客户端全部连到 grafana.com (报告 §7 F-4)。
+    #   取不到就空着交给下游: deploy.py 对 REALITY**明确报错**, 其它档位
+    #   由发送侧拒发并说明原因。绝不拿伪装域名顶替。
+    MK_SERVER_ADDR=$(_mk_server_addr || true)
+    if [[ -n "$MK_SERVER_ADDR" ]]; then
+        _g "  本机对外地址 (客户端要连的): $MK_SERVER_ADDR"
+    elif [[ "$sec" == "reality" ]]; then
+        _y "  取不到本机对外地址 —— REALITY 会因此拒绝生成 (伪装域名不能顶替它)"
+        _o "    给法: XRAY_PUBLIC_IP=<公网地址>, 或在 install_info.env 写 link_ip=<公网地址>"
+    fi
+
     # python 侧拼 opts, 避免在 bash 里拼 JSON (引号地狱)
     local opts_json
     [[ ",$enh," == *",ech,"* ]] && mk_ech="1"   # 预置自带 (如预置⑤) 也算
@@ -1489,7 +1568,7 @@ mk_run() {
                 MK_DECRYPTION="$mk_dec" MK_CLIENT_ENC="$mk_cli_enc" \
                 MK_MLDSA_SEED="$mldsa_seed" MK_MLDSA_VERIFY="$mldsa_verify" \
                 MK_XHTTP_MODE="$xhttp_mode" MK_ECH="$mk_ech" \
-                MK_DEST="${MK_DEST:-}" \
+                MK_DEST="${MK_DEST:-}" MK_SERVER_ADDR="${MK_SERVER_ADDR:-}" \
                 python3 - <<'PY'
 import json, os
 proto = os.environ["MK_PROTOCOL"]; cred = os.environ.get("MK_CRED", "")
@@ -1571,6 +1650,13 @@ if _dst:
     opts["dest"] = _dst if ":" in _dst else _dst + ":443"
     if not opts.get("sni"):
         opts["sni"] = _dst
+# ★ 本机对外地址 (客户端要连的地址) —— 与上面的 dest/sni (伪装目标) 无关。
+#   deploy.py 用它写分享元数据里的 host; REALITY 档没有 domain 可用, 少了
+#   这个字段 host 就会落成伪装域名 (报告 §7 F-4)。空值不写, 让 deploy 自己
+#   按 install_info.env 兜底 / 报错 —— 在这里编一个地址比不写更糟。
+_sa = os.environ.get("MK_SERVER_ADDR", "").strip()
+if _sa:
+    opts["server_addr"] = _sa
 print(json.dumps(opts, ensure_ascii=False))
 PY
     ) || { _e "  组装规格失败"; return 1; }

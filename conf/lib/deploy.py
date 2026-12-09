@@ -71,8 +71,77 @@ def default_share_dir():
 # 各档位下 Xray 的监听地址
 LISTEN_FOR = {ACCESS_CDN: "0.0.0.0", ACCESS_NGINX: "127.0.0.1"}
 
-# 分享链接里对外暴露的地址。nginx 模式下用户连的是域名, 不是 127.0.0.1。
-PUBLIC_HOST_SOURCE = {ACCESS_CDN: "domain", ACCESS_NGINX: "domain"}
+# ---------------------------------------------------------------- 对外地址
+#
+# ★ 分享元数据里的 host 是"客户端**实际去连**的地址", 与"这个节点伪装成谁"
+#   是两个不同的值 —— REALITY 上它们必然不同:
+#
+#       dest / sni   = 伪装目标 (grafana.com 这类**别人的**站点, 借它的证书)
+#       对外地址      = 本机的公网地址 (或指向本机的域名)
+#
+#   以前 plan() 在这里写的是 `opts["domain"] or opts["sni"]`。而 REALITY 档
+#   根本不需要证书, mknode 也从不传 domain —— 于是 host 直接落成伪装域名。
+#   实测 (RN, 端到端报告 §7 F-4):
+#       out/share/CC-VLESS-01.json  "host": "grafana.com"
+#       out/CC-VLESS-01.yaml        server: grafana.com
+#   按分享产物导入的客户端**全部连到 grafana.com**, 而服务端一切正常 ——
+#   最典型的"看起来建成了、其实谁都用不了"。
+#
+#   现在的判据 (顺序即优先级, 取不到就报错, 绝不用 sni/dest 顶替):
+#     1. 调用方显式给 (opts["public_host"] / opts["server_addr"]) —— 唯一真相;
+#     2. TLS 档 / nginx 档: 客户端连的就是那个域名 (证书与站点都按它配);
+#     3. 安装信息里记录的本机对外地址 (install_info.env 的 link_ip / PUBLIC_IP);
+#     4. 仍为空 → REALITY 明确报错 (见 plan()), 其它档位保持原有回落。
+#
+#   ★ 故意**不读** dest_server: 那是 REALITY 的伪装域名, 正是这条缺陷里
+#     被顶替进来的那个值。两个字段名长得像, 语义相反。
+def _saved_public_addr():
+    """install_info.env / catmi.env 里记录的本机对外地址 (link_ip > PUBLIC_IP)。
+
+    只认这两个键。dest_server 是伪装域名, PUBLIC_IP/link_ip 才是"客户端连
+    得上的本机地址" (写入方是 XRevise.sh, 见 conf/XRevise.sh:127-160)。
+    """
+    import re
+    base = os.environ.get("XRAY_BASE", "/root/catmi/xray")
+    for path in (os.path.join(base, "install_info.env"), "/root/catmi/catmi.env"):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                txt = fh.read()
+        except OSError:
+            continue
+        for key in ("link_ip", "PUBLIC_IP"):
+            m = re.search(r'^%s=["\']?([^"\'\s]+)' % key, txt, re.M)
+            if m and m.group(1).strip():
+                return m.group(1).strip()
+    return ""
+
+
+def resolve_public_host(security, tier, domain="", opts=None):
+    """决定分享元数据里的 host, 返回 (host, source)。
+
+    source ∈ explicit / domain / server_addr / unresolved —— 写进 meta 便于
+    "这条链接为什么指向这个地址"可追溯 (以前完全没有这层信息, 只能猜)。
+    """
+    opts = opts or {}
+    sec = (security or "").strip().lower()
+    # 1) 调用方显式给的地址/域名: 它比任何探测都权威
+    for key in ("public_host", "server_addr"):
+        v = str(opts.get(key) or "").strip()
+        if v:
+            return v, "explicit"
+    # 2) TLS 档与 nginx 档: 客户端连的就是这个域名 (证书/站点/回源都按它)
+    #    REALITY 例外 —— 它的 domain/sni 是伪装目标, 永远不是本机地址。
+    dom = str(domain or "").strip()
+    if dom and (sec == "tls" or (tier == ACCESS_NGINX and sec != "reality")):
+        return dom, "domain"
+    # 3) 本机对外地址 (安装信息)
+    saved = _saved_public_addr()
+    if saved:
+        return saved, "server_addr"
+    # 4) 取不到: 绝不拿 sni/dest 顶替
+    if sec == "reality":
+        return "", "unresolved"
+    return dom, ("domain" if dom else "unresolved")
 
 
 def plan(protocol, transport, security, opts=None, tier=None):
@@ -94,7 +163,12 @@ def plan(protocol, transport, security, opts=None, tier=None):
         tier = ACCESS_CDN
 
     port = opts.get("port")
+    # ★ domain 与"对外地址"是两个变量, 不能合用一个名字:
+    #   REALITY 档的 domain/sni 是**伪装目标** (grafana.com 这类别人的站点),
+    #   把它当 host 就是 §7 F-4 那条缺陷。对外地址单独算, 见 resolve_public_host。
     domain = opts.get("domain") or opts.get("sni")
+    public_host, public_host_source = resolve_public_host(
+        security, tier, opts.get("domain") or "", opts)
     tag = opts.get("tag") or f"{protocol}-{transport}-{security}"
 
     # ---- 校验: 在生成之前把话说清楚 ----
@@ -138,6 +212,19 @@ def plan(protocol, transport, security, opts=None, tier=None):
     if tier == ACCESS_NGINX and opts.get("cert_file"):
         opts["cert_file"] = None
         opts["key_file"] = None
+
+    # ★ 对外地址取不到时, REALITY **明确报错**, 绝不拿伪装域名顶替。
+    #   (其它档位保持原有回落: 缺地址时 share_target 会拒发并说明原因,
+    #    不会写出一条指向别人站点的链接。)
+    if not public_host and (security or "").lower() == "reality":
+        errors.append(
+            "取不到本机对外地址 (客户端该连哪个地址)。\n"
+            "  原因: REALITY 的 dest/sni 是**伪装目标**, 不是本机地址 ——\n"
+            "        拿它写分享链接会让客户端连到别人的站点 (实测过: grafana.com)。\n"
+            "  给法: XRAY_PUBLIC_IP=<公网地址>, 或在 install_info.env 里写\n"
+            "        link_ip=<公网地址> 后重建。\n"
+            "  (菜单 13 / 协议脚本走同一条链, 已经会自己探测本机地址。)"
+        )
 
     if errors:
         return {"fragment": None, "meta": None, "nginx": None, "errors": errors}
@@ -262,10 +349,11 @@ def plan(protocol, transport, security, opts=None, tier=None):
     #   若在橙云后面, 它解析到 CF 的边缘, 裸 REALITY 握手在那里必失败。
     #   以前这里一律写 domain, 于是 reality-reality 的链接指向橙云域名,
     #   导入正常、一连就断, 而服务端一切正常。
-    public_host = (opts.get("public_host") or "").strip() or domain
-
+    #   ★ 现在 public_host 在 plan() 开头就算好了 (resolve_public_host),
+    #     并带出来源; REALITY 取不到地址时上面已经报错, 走不到这里。
     meta = {
         "host": public_host,
+        "host_source": public_host_source,
         "port": public_port,
         "name": opts.get("name") or tag,
         "tier": tier,
@@ -636,8 +724,20 @@ def adopt(frag_path, domain=None, tier=None, path=None, conf_dir=None,
     # 分享链接里要对外暴露的端口: nginx 档位下是 443, 不是 Xray 的端口
     public_port = 443 if t == ACCESS_NGINX else port
 
+    # ★ 对外地址与"伪装域名"分开算 (与 plan() 同一条判据)。
+    #   这里以前写的是 `dom or "127.0.0.1"`, 而 dom 的兜底来自 serverName ——
+    #   REALITY 片段的 serverName 就是伪装目标 (grafana.com 这类)。没传
+    #   --domain 的调用方 (老协议脚本 / batch) 就会把 host 写成伪装域名。
+    #   ★ 调用方显式给的 --domain 仍然最优先 (Reality.sh 传的是 link_ip)。
+    _host, _hsrc = resolve_public_host(security, t, dom,
+                                       {"public_host": (domain or "").strip()})
+
     meta = {
-        "host": dom or "127.0.0.1",
+        # REALITY 取不到本机地址时**留空**, 而不是写 127.0.0.1 ——
+        # 空 host 会被 nodes.share_target 明确拒发并说明原因;
+        # 127.0.0.1 则是一条"看起来合法、客户端连自己"的死链。
+        "host": _host or ("" if (security or "").lower() == "reality" else "127.0.0.1"),
+        "host_source": _hsrc,
         "port": public_port,
         "name": tag,
         "tier": t,
