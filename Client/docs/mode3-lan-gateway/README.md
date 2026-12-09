@@ -115,7 +115,7 @@ systemd-resolved 占着 `127.0.0.53:53` 和 `127.0.0.54:53`；绑通配会撞上
 
 | 方案 | dig 结果 | 是否经节点 |
 |---|---|---|
-| `dns-in → proxy`（UDP 53 直送 8.8.8.8） | ✅ 172.66.147.243 | ✅ 日志 `[dns-in -> proxy]` |
+| `dns-in → proxy`（UDP 53 直送 8.8.8.8） | ✅ 198.51.100.10 | ✅ 日志 `[dns-in -> proxy]` |
 | `dns-in → block` | ❌ 超时 | 证明路由规则对该入站生效 |
 | `dns-in → direct`（对照） | ✅ | — |
 | `dns-in → dns 出站`（DoH 上游） | ✅ | ✅ `from DNS accepted https://1.1.1.1/dns-query [-> proxy]` |
@@ -137,9 +137,9 @@ systemd-resolved 占着 `127.0.0.53:53` 和 `127.0.0.54:53`；绑通配会撞上
 实测（含 `hosts` 与不含各跑一遍）：
 
 ```
-www.baidu.com  → 103.235.46.102   （命中 geosite:cn → dns.alidns.com）
-www.qq.com     → 43.159.109.55    （同上）
-www.google.com → 142.251.154.119  （命中 !cn → 1.0.0.1）
+www.baidu.com  → 198.51.100.11   （命中 geosite:cn → dns.alidns.com）
+www.qq.com     → 198.51.100.12    （同上）
+www.google.com → 198.51.100.13  （命中 !cn → 1.0.0.1）
 DNS 上游连接 2 条，全部 -> proxy；直连泄露 0 条
 ```
 `hosts` 有没有都一样能跑（节点侧会解析 DoH 主机名），保留是为了确定性。
