@@ -165,6 +165,13 @@ cmd_capabilities() {
                        "$ROOT/conf/lib/preset.sh" 2>/dev/null | paste -sd, -)"
     fi
   fi
+  # schema 的真实前提 = ① conf/mknode.sh（旗标真源）② conf/lib/preset.sh
+  # （枚举/预置的唯一真源）。缺一就报 supported:false —— 导不出一张和内核一致的
+  # 字段表时，让 PCC 隐藏"自定义建站"入口，而不是给它一张假表单。
+  local schema_ok="false"
+  if [[ -f "$ROOT/conf/mknode.sh" && -r "$ROOT/conf/lib/preset.sh" ]]; then
+    schema_ok="true"
+  fi
   # ---- 两个只读子命令, supported 按**本机实况**报, 不预设 true (能力表不撒谎):
   #   validate 需要 ① conf/ 存在 ② 本机有 xray 二进制 (没有内核就没法 run -test);
   #   export   只需要 conf/ 存在 (纯读片段, 不需要内核)。
@@ -200,10 +207,11 @@ cmd_capabilities() {
   emit "$(python3 - "$role" "$has_client" "$remove_ok" "$SCHEMA" "$CLIENT_PREFIX" \
                           "$create_ok" "$create_protos" "$validate_ok" \
                           "$export_ok" "$xray_bin" "$vreason" \
-                          "$upgrade_ok" "$upgrade_entry" "$ureason" <<'PY'
+                          "$upgrade_ok" "$upgrade_entry" "$ureason" \
+                          "$schema_ok" <<'PY'
 import json, sys
 role, hc, hs, schema, cprefix, cok, cprotos, vok, eok, kbin, vreason, \
-    uok, uentry, ureason = sys.argv[1:15]
+    uok, uentry, ureason, sok = sys.argv[1:16]
 b = lambda s: s == "true"
 protos = [p for p in (cprotos or "").split(",") if p]
 print(json.dumps({
@@ -243,6 +251,26 @@ print(json.dumps({
                            if b(cok) else
                            {"supported": False,
                             "reason": "conf/mknode.sh 缺少 argv 前端（旧版本脚本）"}),
+    # schema：把 mknode 的 argv 前端 + 预置表**结构化导出**成字段表（只读、
+    # 无副作用、非 root 可跑）。preset 的 values 由 x_preset_count/x_preset_field
+    # 现算，所以上游改预置表不需要改适配层。
+    "server.node.schema": ({"supported": True, "since": 2, "json": True,
+                            "read_only": True, "protocols": protos,
+                            "derived_fields": ["transport", "security", "flow", "enh"],
+                            "show_if": ["preset", "tier"],
+                            "source": "conf/mknode.sh:479(mk_arg_usage)+conf/lib/preset.sh:X_PRESETS"}
+                           if b(sok) else
+                           {"supported": False,
+                            "reason": "缺少 conf/mknode.sh 或 conf/lib/preset.sh（schema 的两个真源）"}),
+    # create --params：键名 = schema 的 fields[].name；未知键/只读键 →
+    # INVALID_ARGUMENT(2)+data.field；简写覆盖同名键；回执带 used_defaults/effective。
+    "server.node.create.params": ({"supported": True, "since": 2, "json": True,
+                                   "merge": "shorthand_wins", "meta_merged": True,
+                                   "unknown_field": "INVALID_ARGUMENT(2)+data.field",
+                                   "receipt": ["used_defaults", "effective"]}
+                                  if b(cok) else
+                                  {"supported": False,
+                                   "reason": "conf/mknode.sh 缺少 argv 前端（旧版本脚本）"}),
     "server.node.remove": {"supported": b(hs), "since": 1 if b(hs) else None,
                            "reason": None if b(hs) else "缺少 conf/node.sh（删除入口）"},
     # validate：整目录 `xray run -test -confdir <conf>` 为准（能抓跨片段冲突），
@@ -859,6 +887,387 @@ finally:
 PY
 }
 
+# =============================================================== server node schema
+# `kctl.sh server node schema --proto <id> [--json]`
+#
+# 契约: handoff/design-2026-12-09/NODE-SCHEMA-CONTRACT.md (A)
+#       + CUSTOM-NODE-DESIGN.md §4.2/§4.3
+#
+# 只读、无副作用、不需要 root、不碰任何服务。
+#
+# ★ 字段的**真源是内核自己**, 这里只做"结构化导出", 不另立第二份:
+#     · 旗标清单  = conf/mknode.sh:479 mk_arg_usage() 里那 19 个 (--help 的原文)
+#     · 预置/枚举 = conf/lib/preset.sh 的 X_PRESETS, 一律用 x_preset_count /
+#                   x_preset_field / _p_tier_of / x_preset_default_list **现算**
+#                   (禁止手抄 30 行 —— 表会随内核升级增删, 抄一份就是等着漂移)
+#   本文件里唯一的"字面枚举"是 mknode 自己那几个 case 白名单与 SS 加密方式
+#   (没有函数可调), 出处写在 data.meta.literal_sources 里。
+
+# 预置表的**唯一读出口**(schema 与 create 共用)。输出 TSV:
+#   PROTOCOLS <空格分隔>                        x_preset_protocols
+#   TRANSPORTS / SECURITY / REALITY_TRANSPORTS  _P_* 白名单变量
+#   TIERDEFAULT <空格分隔档位>                  _P_TIER_DEFAULT（默认全协议取哪几档）
+#   TIER   <协议:序号> <档位>                   _P_TIERS_table 整张（不抄内容）
+#   COUNT  <n>                                  x_preset_count
+#   ROW    <预置行原文>                         X_PRESETS 里属于该协议的行
+#
+# ★ 行内列**不在 shell 里切**：列分隔符是 `|`，而预置行尾可能没有第 6 列 ——
+#   bash 的 read 会丢末尾空字段（preset.sh 文件头写明了这个坑），所以切列
+#   交给消费方 python 的 split("|")（与 `cut -d'|' -fN` 同语义：空列保留，
+#   缺列按空串）。这里只 printf 原文，不逐格 fork cut/awk —— 实测本机
+#   一次 fork+exec ≈ 14ms，60 次 cut 就把 schema 拖到秒级。
+# 用独立 `bash -s` 执行: 不在 kctl.sh 的命名空间里 source 预置表 —— 它定义
+# X_PRESETS 与一堆 x_*/_p_* 函数, 混进适配层就等于在适配层又存了一份状态。
+_kctl_preset_spec() { # <preset.sh> <proto>
+  local ps="$1" p="$2"
+  [[ -r "$ps" ]] || return 3
+  bash -s "$ps" "$p" <<'EOS'
+set -u
+. "$1" 2>/dev/null || exit 3
+proto="$2"
+printf 'PROTOCOLS\t%s\n' "$(x_preset_protocols | paste -sd' ' -)"
+printf 'TRANSPORTS\t%s\n' "${_P_TRANSPORTS:-}"
+printf 'SECURITY\t%s\n' "${_P_SECURITY:-}"
+printf 'REALITY_TRANSPORTS\t%s\n' "${_P_REALITY_TRANSPORTS:-}"
+printf 'TIERDEFAULT\t%s\n' "${_P_TIER_DEFAULT:-}"
+while IFS=' ' read -r _k _v; do
+  [[ -n "${_k:-}" ]] && printf 'TIER\t%s\t%s\n' "$_k" "${_v:-}"
+done < <(_P_TIERS_table)
+[[ -n "$proto" ]] || exit 0
+printf 'COUNT\t%s\n' "$(x_preset_count "$proto" 2>/dev/null)"
+for _row in "${X_PRESETS[@]}"; do
+  [[ "${_row%%|*}" == "$proto" ]] || continue
+  printf 'ROW\t%s\n' "$_row"
+done
+EOS
+}
+
+cmd_server_node_schema() {
+  local proto=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --proto|--protocol) _need_val "$1" "$#" "${2:-}"; proto="$2"; shift 2 ;;
+      --json) JSON=1; shift ;;
+      *) JSON=1; _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2 ;;
+    esac
+  done
+  [[ -n "$proto" ]] || \
+    { JSON=1; _json_fail INVALID_ARGUMENT "缺少 --proto" '{"field":"proto"}' 2; }
+
+  local mk="$ROOT/conf/mknode.sh" ps="$ROOT/conf/lib/preset.sh"
+  # 两个真源缺一就不"猜"一份字段表出来: 那样导出的枚举一定和内核对不上,
+  # 而 schema 撒谎比 schema 不支持更糟 (PCC 会照着画一张假表单)。
+  [[ -f "$mk" ]] || { JSON=1; _json_fail UNSUPPORTED \
+    "缺少 conf/mknode.sh（服务端组件未安装？它是旗标真源）" '{"reason":"no_mknode"}' 3; }
+  [[ -r "$ps" ]] || { JSON=1; _json_fail UNSUPPORTED \
+    "缺少 conf/lib/preset.sh（预置表是 schema 的唯一真源）" '{"reason":"no_preset_table"}' 3; }
+
+  local spec protos dj
+  spec="$(_kctl_preset_spec "$ps" "$proto" 2>/dev/null)" || spec=""
+  [[ -n "$spec" ]] || { JSON=1; _json_fail UNSUPPORTED \
+    "读不出预置表: $ps" '{"reason":"preset_source_unreadable"}' 3; }
+  protos="$(printf '%s\n' "$spec" | sed -n 's/^PROTOCOLS	//p')"
+  if ! printf '%s\n' $protos | grep -qxF -- "$proto"; then
+    dj="$(python3 -c 'import json,sys;print(json.dumps({"field":"proto","value":sys.argv[1],"allowed":sys.argv[2].split()},ensure_ascii=False))' "$proto" "$protos")"
+    JSON=1; _json_fail UNSUPPORTED \
+      "协议 $proto 不支持自定义建站（预置表里没有它；可用: $protos）" "$dj" 3
+  fi
+
+  local ver data
+  ver="$(head -1 "$ROOT/VERSION" 2>/dev/null | tr -d '[:space:]')"
+  # 字段表在 python 里拼: bash 拼 JSON 是引号地狱, 而 help 里全是中文标点。
+  data="$(python3 - "$proto" "$ps" "$mk" "${ver:-unknown}" "$spec" <<'PY'
+import json, sys
+
+proto, ps_path, mk_path, kern_ver = sys.argv[1:5]
+# 数据走 argv 而不是 stdin: `python3 -` 已经把 stdin 用来读程序本身了，
+# 再在程序里读 sys.stdin 只会拿到 EOF（实测：protocols/presets 静默为空）。
+spec_text = sys.argv[5]
+
+spec = {}
+rows = []
+tiers = {}
+for line in spec_text.splitlines():
+    if not line:
+        continue
+    f = line.split("\t")
+    if f[0] == "ROW":
+        rows.append(f[1] if len(f) > 1 else "")
+    elif f[0] == "TIER":
+        tiers[f[1] if len(f) > 1 else ""] = f[2] if len(f) > 2 else ""
+    else:
+        spec[f[0]] = f[1] if len(f) > 1 else ""
+
+# 列口径与 `cut -d'|' -fN` 一致：空列保留、缺列按空串（不顶位）。
+# preset.sh 表头写明了"末尾空字段会被 read 丢掉"的坑，所以这里用 split("|")。
+def row_cols(raw, n=6):
+    cols = raw.split("|")
+    while len(cols) < n:
+        cols.append("")
+    return cols
+
+
+tier_default = (spec.get("TIERDEFAULT") or "").split()
+presets = []
+for idx, raw in enumerate(rows, start=1):
+    c = row_cols(raw)
+    presets.append({"id": str(idx), "transport": c[1], "security": c[2],
+                    "enh": c[5], "label": c[3], "note": c[4],
+                    "tier": tiers.get("%s:%d" % (proto, idx), "special")})
+# 推荐档 = 档位落在 _P_TIER_DEFAULT 里的那些（与 _p_default_indexes 同一判据，
+# 数据全部来自内核表：上两行刚倒出来的 TIERDEFAULT / _P_TIERS_table）。
+recommended = [p["id"] for p in presets if p["tier"] in tier_default]
+
+protos = (spec.get("PROTOCOLS") or "").split()
+transports = (spec.get("TRANSPORTS") or "").split()
+securities = (spec.get("SECURITY") or "").split()
+reality_tr = (spec.get("REALITY_TRANSPORTS") or "").split()
+
+
+def ids(pred):
+    return [p["id"] for p in presets if pred(p)]
+
+
+reality_ids = ids(lambda p: p["security"] == "reality")
+tls_ids = ids(lambda p: p["security"] == "tls")
+xhttp_ids = ids(lambda p: p["transport"] == "xhttp")
+
+
+def pick(i):
+    for p in presets:
+        if p["id"] == i:
+            return p
+    return None
+
+
+# 内核的默认预置是**字面 1**（conf/mknode.sh 里 `mk_ni_preset "$proto"
+# "${MK_ARG_PRESET:-1}"`），不是"推荐档里的第一个" —— 两者含义不同：
+# 这里如实报 1，把推荐档另放到 presets[].recommended。
+dpid = "1" if pick("1") else (presets[0]["id"] if presets else "1")
+dp = pick(dpid) or {}
+
+
+def flow_of(p):
+    # 与 conf/mknode.sh:1547-1551 同一条规则: 只有 vless + 裸 TCP(raw/tcp) +
+    # (reality 或预置第 6 列带 vision) 才补 xtls-rprx-vision。
+    if not p:
+        return None
+    if proto == "vless" and p["transport"] in ("raw", "tcp") and \
+       (p["security"] == "reality" or "vision" in p["enh"]):
+        return "xtls-rprx-vision"
+    return None
+
+
+F = []
+
+
+def fld(name, label, typ, default=None, required=False, group="basic",
+        values=None, help="", advanced=False, secret=False, derived=False,
+        show_if=None, **extra):
+    f = {"name": name, "label": label, "type": typ,
+         "default": default, "required": required}
+    if values is not None:
+        f["values"] = values
+    f["group"] = group
+    if show_if:
+        f["show_if"] = show_if
+    if advanced:
+        f["advanced"] = True
+    if secret:
+        f["secret"] = True
+    if derived:
+        f["derived"] = True
+    f["help"] = help
+    f.update(extra)
+    F.append(f)
+
+
+# ---- 协议 / 预置 ---------------------------------------------------------
+fld("proto", "协议", "enum", required=True, group="basic", values=protos,
+    help="建节点的协议。可选值来自 conf/lib/preset.sh 的预置表（内核唯一真源），"
+         "不接受表外协议。创建后不可改。")
+
+fld("preset", "预置档", "enum", default=dpid, group="preset",
+    values=[p["id"] for p in presets],
+    value_labels={p["id"]: p["label"] for p in presets},
+    value_tiers={p["id"]: p["tier"] for p in presets},
+    recommended=recommended,
+    help="预置档 = 一次填好 transport/security/加密增强（下面的 derived 字段）。"
+         "编号跳号是正常的：它就是预置序号（与命令行 `%s:4` 同一口径）。"
+         "默认 1 是内核默认档，★ 推荐见 recommended。" % proto)
+
+# ---- 由预置派生（只读） --------------------------------------------------
+fld("transport", "传输", "enum", default=dp.get("transport"), group="transport",
+    values=transports, derived=True,
+    help="由 preset 派生（预置表第 2 列），只读。REALITY 只允许 %s —— "
+         "ws/httpupgrade 属于\"校验通过但永远连不上\"，预置层就拦了。"
+         % ("/".join(reality_tr) or "raw/tcp/xhttp/grpc"))
+
+fld("security", "安全层", "enum", default=dp.get("security"), group="security",
+    values=securities, derived=True,
+    help="由 preset 派生（预置表第 3 列），只读。")
+
+fld("flow", "Flow", "enum", default=flow_of(dp), group="advanced",
+    values=["xtls-rprx-vision"], derived=True, advanced=True,
+    help="由 preset + security 派生，只读。只有 vless 裸 TCP(raw/tcp) 且 "
+         "reality 或预置带 vision 时才加 xtls-rprx-vision；null = 不加。"
+         "套在 XHTTP/gRPC 上自相矛盾，内核不会加。")
+
+fld("enh", "加密增强（预置第 6 列）", "text", default=dp.get("enh", ""),
+    group="advanced", derived=True, advanced=True,
+    help="预置表第 6 列的标记（mlkem / mldsa65 / vision / xhttp-auto / ech …），"
+         "只读。真正的密钥在建节点那一刻由内核现生成，表里只有\"要哪一档\"——"
+         "把密钥预置进表里等于让所有服务器共用同一把私钥。")
+
+# ---- 基本 ----------------------------------------------------------------
+fld("port", "监听端口", "port", group="basic",
+    help="1-65535。留空 = 内核自动挑一个空闲端口（回执 used_defaults 会写 port）。"
+         "已被占用 → exit 4 CONFLICT：内核不替你换端口，否则\"我让你开 30001\"和"
+         "\"实际开在 3xxxx\"之间会出现一个没人知道的差。")
+
+fld("tier", "接入方式", "enum", default="cdn", group="basic", values=["cdn", "nginx"],
+    help="★ 不是预置分档。cdn = Xray 监听 0.0.0.0，Cloudflare 回源到该端口；"
+         "nginx = 只监听 127.0.0.1，由 nginx 统一入口转发。取值为 mknode 的 case 白名单。")
+
+fld("tag", "节点名", "text", group="basic",
+    help="片段名/文件名。留空 = x-<协议><两位编号>-<安全>[-CDN]。"
+         "已存在 → exit 4；不能以 00- 开头（公共段命名空间，建出来是\"列表里看不见\"的节点）。")
+
+# ---- 域名 / 证书 / REALITY -----------------------------------------------
+fld("domain", "域名 / SNI", "domain", default="", group="security",
+    show_if={"preset": tls_ids},
+    help="TLS 档的域名。给了 cert 可留空（取证书 CN/SAN）；没给证书则按它自签"
+         "（自签只在支持 pin 的客户端能连）。留空且算不出伪装域名 → 内核 exit 2，不会替你编一个。")
+
+fld("dest", "REALITY 伪装目标", "domain", default="", group="security",
+    show_if={"preset": reality_ids},
+    help="REALITY 的 target/SNI，必须是真的在跑的 TLS 站点（建议 www.cloudflare.com）。"
+         "留空 → 先取 domain，再取 install_info.env 的 dest_server；都没有 → 内核 exit 2。"
+         "空 target 会让整机 confdir 起不来，所以内核绝不落空值。"
+         "☆ 没标 required：这里是 OR(dest, domain, dest_server) 条件，而 required_if "
+         "只能表达 AND，标成必填会挡掉合法提交。")
+
+fld("cert", "证书文件", "path", default="", group="cert", show_if={"preset": tls_ids},
+    help="真证书路径（PEM）。必须与 key 成对给出，缺一个 → exit 2（不会悄悄改自签）。"
+         "留空 = 按域名自签。CDN 档 + 自签 = 回源必失败（Cloudflare 不收自签）。")
+
+fld("key", "私钥文件", "path", default="", group="cert", advanced=True, secret=True,
+    show_if={"preset": tls_ids},
+    help="与 cert 配对的私钥路径。显式给了就必须配对（内核比对公钥；deploy.py 与 "
+         "xray run -test 都不查这一对，只有真握手会失败）。委托给内核时留空即可。")
+
+# ---- 凭据（按协议出现） --------------------------------------------------
+if proto in ("vless", "vmess"):
+    fld("uuid", "UUID", "secret", group="auth", advanced=True, secret=True,
+        help="留空由内核生成（uuid4）。内核校验必须是标准 UUID。"
+             "本项目不回显凭据 —— 创建后只能从客户端分享链接看，"
+             "used_defaults 只报字段名不报值。")
+
+if proto in ("trojan", "hysteria2", "shadowsocks", "socks", "http"):
+    fld("password", "密码", "secret", group="auth", advanced=True, secret=True,
+        help="留空由内核生成（ss/socks 按加密方式/协议定长度）。"
+             "非交互建 socks/http 一律带认证：无认证暴露到公网等于开放代理。")
+
+if proto == "shadowsocks":
+    fld("method", "SS 加密方式", "enum", default="2022-blake3-aes-128-gcm",
+        group="auth", advanced=True,
+        values=["2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm",
+                "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"],
+        help="SS2022 三种 + 通用两种（mknode 的 ui_pick 行）。密码长度随之而定："
+             "128 → 16 字节原文，256/chacha → 32 字节 —— 长度不对内核报 illegal base64，"
+             "从字面完全看不出是这里。")
+
+if proto in ("socks", "http"):
+    fld("user", "认证用户名", "text", group="auth", advanced=True,
+        help="留空由内核生成。只给用户名不给密码 = 建出\"认证表为空\"的节点："
+             "谁认证都失败，而 xray run -test 完全放行（审计 X-05）。")
+
+# ---- 传输开关 / 高级 -----------------------------------------------------
+fld("xhttp_mode", "XHTTP 模式", "enum", group="transport",
+    values=["stream-up", "packet-up", "stream-one", "auto"],
+    show_if={"preset": xhttp_ids},
+    help="留空 = reality→stream-up，其余 auto。REALITY 下 auto 会退化成 stream-one"
+         "（合流）；要上下行真正分离必须显式选 stream-up。")
+
+fld("ech", "ECH", "enum", default="off", group="advanced", advanced=True,
+    values=["on", "off"], show_if={"tier": ["cdn"]},
+    help="ECH（ClientHello 加密）：走橙云时不开，真实 SNI 会外泄。默认 off；"
+         "预置自带 ech（如 ⑤）时内核强制 on。--ech 还接受 1/0/yes/no。")
+
+fld("reality_key", "REALITY 私钥", "secret", group="advanced", advanced=True, secret=True,
+    show_if={"preset": reality_ids},
+    help="留空 = 内核用 xray x25519 现生成（推荐）。显式给必须与 reality_pub 成对且配对；"
+         "不配对时配置校验全过，只有真握手失败。")
+
+fld("reality_pub", "REALITY 公钥", "secret", group="advanced", advanced=True, secret=True,
+    show_if={"preset": reality_ids},
+    help="分享链接要用。留空由内核生成；公钥与私钥不配对时客户端会静默丢弃节点。")
+
+writeable = [f["name"] for f in F if not f.get("derived")]
+derived = [f["name"] for f in F if f.get("derived")]
+
+presets_out = []
+for p in presets:
+    presets_out.append({
+        "id": p["id"], "label": p["label"], "note": p["note"],
+        "tier": p["tier"], "recommended": p["id"] in recommended,
+        "params": {"transport": p["transport"], "security": p["security"],
+                   "enh": p["enh"], "flow": flow_of(p)},
+        "requires": (["dest"] if p["security"] == "reality"
+                     else (["domain"] if p["security"] == "tls" else [])),
+    })
+
+data = {
+    "kernel": "xray",
+    "proto": proto,
+    "protocol_label": proto.upper(),
+    "protocols": protos,
+    "presets": presets_out,
+    "derived_enums": {"transport": transports, "security": securities,
+                      "reality_transports": reality_tr,
+                      "tier_access": ["cdn", "nginx"],
+                      "xhttp_mode": ["stream-up", "packet-up", "stream-one", "auto"]},
+    "fields": F,
+    "meta": {
+        "schema": 1,
+        "source": "conf/mknode.sh:479 mk_arg_usage()（19 个旗标）+ "
+                  "conf/lib/preset.sh:X_PRESETS",
+        "preset_source": "x_preset_count / x_preset_field / _p_tier_of / "
+                         "x_preset_default_list 现算（本层不留第二份表）",
+        "field_count": len(F),
+        "writeable": writeable,
+        "derived": derived,
+        "excluded_flags": [
+            {"flag": "--json", "reason": "传输层开关（stdout 只留一行 JSON），不是节点字段"},
+            {"flag": "--yes", "reason": "非交互确认位，内核侧等价常开"},
+            {"flag": "-h/--help", "reason": "帮助输出，不是节点字段"},
+        ],
+        "literal_sources": [
+            "tier(access): conf/mknode.sh 的 case cdn|nginx",
+            "xhttp_mode: conf/mknode.sh 的 case stream-up|packet-up|stream-one|auto",
+            "ech: conf/mknode.sh 的 case on|off|1|0|yes|no",
+            "method: conf/mknode.sh 的 ui_pick 行（SS 加密方式）",
+        ],
+        "notes": [
+            "--tier 是**接入方式**(cdn|nginx)；presets[].tier 是**预置分档**"
+            "(core|cdn|compat|special) —— 同名不同义，别混。",
+            "derived 字段（transport/security/flow/enh）只读；create --params 传它们会 "
+            "INVALID_ARGUMENT(2)：手改它们等于绕过预置表的组合白名单。",
+            "default=null 表示\"内核自动\"（端口/凭据/节点名）：UI 显示 <自动>，不要提交。",
+            "secret=true 的字段不回显：创建后只能从分享链接看，used_defaults 只报字段名。",
+            "未给 dest/domain 时内核还会尝试 install_info.env 的 dest_server；"
+            "所以 schema 不把 dest 标成 required（required_if 的 AND 语法表达不了这个 OR）。",
+        ],
+        "kernel_version": kern_ver,
+    },
+}
+print(json.dumps(data, ensure_ascii=False))
+PY
+)" || data=""
+  [[ -n "$data" ]] || { JSON=1; _json_fail INTERNAL "生成 schema 失败" "null" 1; }
+  emit "$data" "ok"
+}
+
 # --------------------------------------------------------------- server node create
 # 非交互建节点。**不重写任何生成逻辑**: 只把 argv 翻译成
 # `conf/mknode.sh --json --yes ...` 并把它那一行 JSON 传成契约的形状。
@@ -869,6 +1278,8 @@ PY
 cmd_server_node_create() {
   local proto="" port="" domain="" cert="" key="" tag="" preset="" tier=""
   local dest="" xhttp_mode="" ech="" no_reload=0
+  local params="" params_mode=0
+  local _f="" _k="" _v="" _r="" _b="" _a="" _i=0
   local timeout="${KCTL_CREATE_TIMEOUT:-180}"
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -884,50 +1295,228 @@ cmd_server_node_create() {
       --xhttp-mode)       _need_val "$1" "$#" "${2:-}"; xhttp_mode="$2"; shift 2 ;;
       --no-reload)        no_reload=1; shift ;;
       --ech)              _need_val "$1" "$#" "${2:-}"; ech="$2";    shift 2 ;;
+      # 契约 (B): 表单一次提交一整组字段。键名 = schema 的 fields[].name。
+      --params)           _need_val "$1" "$#" "${2:-}"; params="$2"; params_mode=1; shift 2 ;;
       --timeout)          _need_val "$1" "$#" "${2:-}"; timeout="$2"; shift 2 ;;
       --json)             JSON=1; shift ;;
       *) JSON=1; _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2 ;;
     esac
   done
 
-  [[ -n "$proto" ]] || { JSON=1; _json_fail INVALID_ARGUMENT "缺少 --proto" "null" 2; }
-  [[ -n "$port" ]]  || { JSON=1; _json_fail INVALID_ARGUMENT "缺少 --port" "null" 2; }
-  [[ "$port" =~ ^[0-9]+$ ]] || { JSON=1; _json_fail INVALID_ARGUMENT "端口必须是数字: $port" "null" 2; }
-  (( port >= 1 && port <= 65535 )) || \
-    { JSON=1; _json_fail INVALID_ARGUMENT "端口必须在 1-65535: $port" "null" 2; }
+  # ------------------------------------------------------------ --params 透传
+  # 契约 (B): `server node create --params '<json>'`
+  #
+  # 规矩（与 NODE-SCHEMA-CONTRACT.md / CUSTOM-NODE-DESIGN §4.2 一致）:
+  #   · 键名 = `server node schema` 的 fields[].name，一个不多一个不少；
+  #     未知键 / 只读键(derived) 一律 INVALID_ARGUMENT(2) + data.field —— 不静默丢参数。
+  #   · 简写(--port/--domain/…)覆盖 params 同名键（后写者赢），被覆盖的键进 data.meta.merged；
+  #   · 没给的字段一律用**内核默认值**（不是适配层的默认值），回执写进 used_defaults。
+  #   · 值只做"内核一定会拒"的那层校验（端口范围/ech 布尔化），其余原样透传 ——
+  #     语义校验只有 conf/mknode.sh 一份，这里不做第二份。
+  local -a pargv=()
+  local supplied="" overridden="" masked="{}" efftsv=""
+  if (( params_mode )); then
+    local pout
+    pout="$(python3 - "$proto" "$port" "$domain" "$cert" \
+             "$key" "$tag" "$preset" "$tier" "$dest" "$xhttp_mode" "$ech" \
+             "$params" <<'PY'
+import json, sys
+
+# 简写旗标（显式给了才参与覆盖；空串 = 没给）
+sh = {"proto": sys.argv[1], "port": sys.argv[2], "domain": sys.argv[3],
+      "cert": sys.argv[4], "key": sys.argv[5], "tag": sys.argv[6],
+      "preset": sys.argv[7], "tier": sys.argv[8], "dest": sys.argv[9],
+      "xhttp_mode": sys.argv[10], "ech": sys.argv[11]}
+sh = {k: v for k, v in sh.items() if v != ""}
+
+# 键 → mknode 旗标。**这张表就是契约的落点**: 键名必须与 schema 的
+# fields[].name 完全一致（测试脚本逐名字对拍）。顺序 = argv 顺序。
+FLAGS = {"proto": "--proto", "preset": "--preset", "port": "--port",
+         "tier": "--tier", "tag": "--tag", "domain": "--domain",
+         "dest": "--dest", "cert": "--cert", "key": "--key",
+         "uuid": "--uuid", "password": "--password", "method": "--method",
+         "user": "--user", "xhttp_mode": "--xhttp-mode", "ech": "--ech",
+         "reality_key": "--reality-key", "reality_pub": "--reality-pub"}
+DERIVED = ("transport", "security", "flow", "enh")
+# 回执里**回显值**的字段（其余只报字段名）。凭据与外层路径一律不回显。
+ECHO = ("proto", "preset", "port", "tier", "tag", "domain", "dest",
+        "xhttp_mode", "ech", "method", "user")
+# 老简写方式在 bash 里已有同名变量, 覆盖后要把新值写回去（EFFV）。
+# key 只写回 bash 变量（配对/存在性校验要用），**不**进 effective 回执。
+EFF = ("proto", "preset", "port", "tier", "tag", "domain", "dest",
+       "cert", "key", "xhttp_mode", "ech", "method", "user")
+
+
+def die(field, msg):
+    msg = " ".join(str(msg).replace("\t", " ").replace("\n", " ").split())
+    sys.stdout.write("ERR\t%s\t%s\n" % (field, msg))
+    raise SystemExit(0)
+
+
+raw = sys.argv[12].strip()      # 数据走 argv: stdin 已被 heredoc 程序占用
+if not raw:
+    die("params", "--params 是空的")
+try:
+    d = json.loads(raw)
+except Exception as e:
+    die("params", "--params 不是合法 JSON: %s" % e)
+if not isinstance(d, dict):
+    die("params", '--params 必须是 JSON 对象, 形如 {"proto":"vless","port":30001}')
+
+# 1) 键校验
+for k in d:
+    if k in DERIVED:
+        die(k, "%s 由预置派生（只读），不接受自定义; 请改 preset（预置层才拦得住非法组合）" % k)
+    if k not in FLAGS:
+        die(k, "未知字段: %s（可用: %s）" % (k, ", ".join(FLAGS)))
+
+# 2) 类型 / 取值
+out = {}
+for k, v in d.items():
+    if k == "port":
+        if isinstance(v, bool) or not (isinstance(v, int) or
+                                       (isinstance(v, str) and v.isdigit())):
+            die(k, "port 必须是整数 1-65535: %r" % (v,))
+        n = int(v)
+        if not 1 <= n <= 65535:
+            die(k, "port 必须在 1-65535: %d" % n)
+        out[k] = str(n)
+    elif k == "ech":
+        if isinstance(v, bool):
+            out[k] = "on" if v else "off"
+        elif isinstance(v, str) and v in ("on", "off", "1", "0", "yes", "no"):
+            out[k] = v
+        else:
+            die(k, "ech 只能是 on/off（或 true/false）: %r" % (v,))
+    else:
+        if isinstance(v, bool):
+            die(k, "%s 需要字符串, 得到 bool" % k)
+        if isinstance(v, (int, float)):
+            v = str(v)
+        if not isinstance(v, str):
+            die(k, "%s 需要字符串, 得到 %s" % (k, type(v).__name__))
+        if any(c in v for c in "\t\n\r"):
+            die(k, "%s 不允许制表符/换行" % k)
+        out[k] = v
+
+# 3) 简写覆盖（后写者赢）
+over = [k for k in out if k in sh]
+merged = dict(out)
+for k, v in sh.items():
+    merged[k] = v
+
+# 4) 输出
+for k in FLAGS:
+    if k in merged and merged[k] != "":
+        sys.stdout.write("ARG\t%s\t%s\n" % (FLAGS[k], merged[k]))
+sys.stdout.write("SUPPLIED\t%s\n" % ",".join(k for k in FLAGS if k in merged))
+sys.stdout.write("OVERRIDDEN\t%s\n" % ",".join(over))
+for k in EFF:
+    if k in merged:
+        sys.stdout.write("EFFV\t%s\t%s\n" % (k, merged[k]))
+# 只报"这个协议真有的"凭据（vless 没有 password，trojan 没有 uuid —— 报出来是噪音）。
+# 协议↔凭据的对应关系与 conf/mknode.sh 的 mk_ni_credential 一致。
+_p = merged.get("proto") or ""
+mask = {}
+if _p in ("vless", "vmess"):
+    mask["uuid"] = "<provided>" if "uuid" in merged else "<auto>"
+if _p in ("trojan", "hysteria2", "shadowsocks", "socks", "http"):
+    mask["password"] = "<provided>" if "password" in merged else "<auto>"
+for _k in ("reality_key", "reality_pub", "key"):
+    if _k in merged:
+        mask[_k] = "<provided>"
+sys.stdout.write("MASKED\t%s\n" % json.dumps(mask, ensure_ascii=False))
+PY
+)" || pout=""
+    if [[ -z "$pout" ]]; then
+      JSON=1; _json_fail INTERNAL "解析 --params 失败（内部错误）" "null" 1
+    fi
+    local _k _a _b _djson
+    while IFS=$'\t' read -r _k _a _b; do
+      case "$_k" in
+        ARG) pargv+=("$_a" "$_b") ;;
+        SUPPLIED) supplied="$_a" ;;
+        OVERRIDDEN) overridden="$_a" ;;
+        EFFV)
+          # effective 回执里**回显**的非密字段（key 之类只写回变量，不来回执）
+          [[ "$_a" == "key" ]] || efftsv+="$_a"$'\t'"$_b"$'\n'
+          case "$_a" in
+            proto) proto="$_b" ;; port) port="$_b" ;; domain) domain="$_b" ;;
+            cert) cert="$_b" ;; key) key="$_b" ;; tag) tag="$_b" ;;
+            preset) preset="$_b" ;; tier) tier="$_b" ;; dest) dest="$_b" ;;
+            xhttp_mode) xhttp_mode="$_b" ;; ech) ech="$_b" ;;
+            method|user) : ;;   # 只透传给内核, 适配层不校验
+          esac ;;
+        MASKED) masked="$_a" ;;
+        ERR)
+          _djson="$(python3 -c 'import json,sys;print(json.dumps({"field":sys.argv[1]},ensure_ascii=False))' "$_a")"
+          JSON=1; _json_fail INVALID_ARGUMENT "$_b" "$_djson" 2 ;;
+      esac
+    done <<< "$pout"
+  else
+    # 老形态（不带 --params）: supplied 由显式旗标还原, 只为让 used_defaults 说真话。
+    supplied="proto,port"
+    [[ -n "$domain" ]]     && supplied+=",domain"
+    [[ -n "$dest" ]]       && supplied+=",dest"
+    [[ -n "$cert" ]]       && supplied+=",cert,key"
+    [[ -n "$tag" ]]        && supplied+=",tag"
+    [[ -n "$preset" ]]     && supplied+=",preset"
+    [[ -n "$tier" ]]       && supplied+=",tier"
+    [[ -n "$xhttp_mode" ]] && supplied+=",xhttp_mode"
+    [[ -n "$ech" ]]        && supplied+=",ech"
+    masked='{}'
+    # 老形态的 effective 只可能是这些非密字段（凭据一律内核自动）
+    for _f in proto preset port tier tag domain dest cert xhttp_mode ech; do
+      [[ -n "${!_f:-}" ]] && efftsv+="$_f"$'\t'"${!_f}"$'\n'
+    done
+  fi
+
+  [[ -n "$proto" ]] || { JSON=1; _json_fail INVALID_ARGUMENT "缺少 --proto" '{"field":"proto"}' 2; }
+  # --params 模式允许不给端口: 契约里 port 的 default=null 就是"内核自动挑空闲端口"。
+  # 老形态（不带 --params）保持 v1 的硬要求，存量调用方的行为逐字节不变。
+  if (( params_mode == 0 )); then
+    [[ -n "$port" ]] || { JSON=1; _json_fail INVALID_ARGUMENT "缺少 --port" '{"field":"port"}' 2; }
+  fi
+  if [[ -n "$port" ]]; then
+    [[ "$port" =~ ^[0-9]+$ ]] || \
+      { JSON=1; _json_fail INVALID_ARGUMENT "端口必须是数字: $port" '{"field":"port"}' 2; }
+    # 10# 前缀: 否则 "030001" 会被 bash 当八进制, 报一句看不懂的语法错
+    (( 10#$port >= 1 && 10#$port <= 65535 )) || \
+      { JSON=1; _json_fail INVALID_ARGUMENT "端口必须在 1-65535: $port" '{"field":"port"}' 2; }
+  fi
   [[ "$timeout" =~ ^[0-9]+$ ]] && (( timeout >= 1 )) || \
     { JSON=1; _json_fail INVALID_ARGUMENT "--timeout 必须是正整数: $timeout" "null" 2; }
   case "${tier:-cdn}" in
     cdn|nginx) ;;
-    *) JSON=1; _json_fail INVALID_ARGUMENT "--tier 只能是 cdn 或 nginx: $tier" "null" 2 ;;
+    *) JSON=1; _json_fail INVALID_ARGUMENT "--tier 只能是 cdn 或 nginx: $tier" '{"field":"tier"}' 2 ;;
   esac
   [[ -z "$preset" ]] || [[ "$preset" =~ ^[0-9]+$ ]] || \
-    { JSON=1; _json_fail INVALID_ARGUMENT "--preset 必须是数字: $preset" "null" 2; }
+    { JSON=1; _json_fail INVALID_ARGUMENT "--preset 必须是数字: $preset" '{"field":"preset"}' 2; }
   if [[ -n "$domain" && ! "$domain" =~ ^[A-Za-z0-9.-]+$ ]]; then
-    JSON=1; _json_fail INVALID_ARGUMENT "域名不合法: $domain (只要主机名)" "null" 2
+    JSON=1; _json_fail INVALID_ARGUMENT "域名不合法: $domain (只要主机名)" '{"field":"domain"}' 2
   fi
   if [[ -n "$dest" && ! "$dest" =~ ^[A-Za-z0-9.-]+$ ]]; then
-    JSON=1; _json_fail INVALID_ARGUMENT "--dest 不合法: $dest (只要主机名)" "null" 2
+    JSON=1; _json_fail INVALID_ARGUMENT "--dest 不合法: $dest (只要主机名)" '{"field":"dest"}' 2
   fi
   case "${xhttp_mode:-}" in
     ""|stream-up|packet-up|stream-one|auto) ;;
-    *) JSON=1; _json_fail INVALID_ARGUMENT "--xhttp-mode 只能是 stream-up/packet-up/stream-one/auto" "null" 2 ;;
+    *) JSON=1; _json_fail INVALID_ARGUMENT "--xhttp-mode 只能是 stream-up/packet-up/stream-one/auto" '{"field":"xhttp_mode"}' 2 ;;
   esac
   case "${ech:-}" in
     ""|on|off|1|0|yes|no) ;;
-    *) JSON=1; _json_fail INVALID_ARGUMENT "--ech 只能是 on 或 off" "null" 2 ;;
+    *) JSON=1; _json_fail INVALID_ARGUMENT "--ech 只能是 on 或 off" '{"field":"ech"}' 2 ;;
   esac
   [[ -z "$tag" ]] || [[ "$tag" =~ ^[A-Za-z0-9._-]+$ ]] || \
-    { JSON=1; _json_fail INVALID_ARGUMENT "tag 不合法: $tag (字母数字 . _ -)" "null" 2; }
+    { JSON=1; _json_fail INVALID_ARGUMENT "tag 不合法: $tag (字母数字 . _ -)" '{"field":"tag"}' 2; }
   # --cert/--key 必须成对: 只给一个就悄悄自签, 调用方会以为用了真证书
   if [[ -n "$cert" && -z "$key" ]] || [[ -n "$key" && -z "$cert" ]]; then
-    JSON=1; _json_fail INVALID_ARGUMENT "--cert 与 --key 必须成对给出" "null" 2
+    JSON=1; _json_fail INVALID_ARGUMENT "--cert 与 --key 必须成对给出" '{"field":"key","pair_with":"cert"}' 2
   fi
   if [[ -n "$cert" && ! -f "$cert" ]]; then
-    JSON=1; _json_fail INVALID_ARGUMENT "证书不存在: $cert" "null" 2
+    JSON=1; _json_fail INVALID_ARGUMENT "证书不存在: $cert" '{"field":"cert"}' 2
   fi
   if [[ -n "$key" && ! -f "$key" ]]; then
-    JSON=1; _json_fail INVALID_ARGUMENT "私钥不存在: $key" "null" 2
+    JSON=1; _json_fail INVALID_ARGUMENT "私钥不存在: $key" '{"field":"key"}' 2
   fi
 
   local mk="$ROOT/conf/mknode.sh"
@@ -940,19 +1529,26 @@ cmd_server_node_create() {
   fi
   if [[ -n "$protos" ]]; then
     if ! printf '%s\n' $protos | grep -qxF -- "$proto"; then
-      JSON=1; _json_fail UNSUPPORTED "不支持的协议: $proto（可用: $protos）" "null" 3
+      JSON=1; _json_fail UNSUPPORTED "不支持的协议: $proto（可用: $protos）" '{"field":"proto"}' 3
     fi
   fi
 
-  local -a argv=(--json --yes --proto "$proto" --port "$port")
-  [[ -n "$domain" ]] && argv+=(--domain "$domain")
-  [[ -n "$dest"   ]] && argv+=(--dest "$dest")
-  [[ -n "$xhttp_mode" ]] && argv+=(--xhttp-mode "$xhttp_mode")
-  [[ -n "$ech"    ]] && argv+=(--ech "$ech")
-  [[ -n "$cert"   ]] && argv+=(--cert "$cert" --key "$key")
-  [[ -n "$tag"    ]] && argv+=(--tag "$tag")
-  [[ -n "$preset" ]] && argv+=(--preset "$preset")
-  [[ -n "$tier"   ]] && argv+=(--tier "$tier")
+  local -a argv=(--json --yes)
+  if (( params_mode )); then
+    # params 的键→argv 映射只在上面 pout 里有一份; 简写已经并入（覆盖）同名键,
+    # 所以这里**不再**追加简写旗标 —— 追加了就是同一个旗标出现两次。
+    argv+=(${pargv[@]+"${pargv[@]}"})
+  else
+    argv+=(--proto "$proto" --port "$port")
+    [[ -n "$domain" ]] && argv+=(--domain "$domain")
+    [[ -n "$dest"   ]] && argv+=(--dest "$dest")
+    [[ -n "$xhttp_mode" ]] && argv+=(--xhttp-mode "$xhttp_mode")
+    [[ -n "$ech"    ]] && argv+=(--ech "$ech")
+    [[ -n "$cert"   ]] && argv+=(--cert "$cert" --key "$key")
+    [[ -n "$tag"    ]] && argv+=(--tag "$tag")
+    [[ -n "$preset" ]] && argv+=(--preset "$preset")
+    [[ -n "$tier"   ]] && argv+=(--tier "$tier")
+  fi
 
   local logf; logf="$(mktemp -t kctl-xray-create.XXXXXX 2>/dev/null)" || logf="/tmp/kctl-xray-create.$$"
   local out rc
@@ -1127,10 +1723,106 @@ print("OK\t" + json.dumps({"kernel": "xray", "node": node,
           _service="restarted"
         fi
       fi
-      emit "$(printf '%s' "${data#OK$'\t'}" | python3 -c '
+      # ------------------------------------------------ 回执: used_defaults / effective
+      # 契约要求"哪些是你没填、我替你决定的"可见（对应 S-UI 的 generateSecrets，
+      # 但更诚实）。派生值来自预置表**现算**，不在适配层写死一遍 flow/security。
+      local _spec _k _v _r _i=0 _epreset="${preset:-1}"
+      local _etr="" _esec="" _eflow="" _eenh=""
+      _spec="$(_kctl_preset_spec "$ROOT/conf/lib/preset.sh" "$proto" 2>/dev/null)"
+      # 取第 _epreset 个预置行 → 第 2/3/6 列（传输/安全层/加密增强）。
+      # 纯参数扩展（`${x#*|}` / `${x%%|*}`），不 fork cut/awk：本机 fork+exec 很贵，
+      # 一次 create 多花 200ms 不值得。列语义与 cut -f 一致（缺列=空串）。
+      while IFS=$'\t' read -r _k _v; do
+        [[ "$_k" == "ROW" ]] || continue
+        _i=$((_i + 1))
+        [[ "$_i" == "$_epreset" ]] || continue
+        _r="${_v#*|}"
+        _etr="${_r%%|*}"; _r="${_r#*|}"
+        _esec="${_r%%|*}"; _r="${_r#*|}"
+        _r="${_r#*|}"; _r="${_r#*|}"
+        _eenh="${_r%%|*}"
+        break
+      done <<< "$_spec"
+      case "$proto:$_etr" in
+        vless:raw|vless:tcp)
+          if [[ "$_esec" == "reality" || "$_eenh" == *vision* ]]; then
+            _eflow="xtls-rprx-vision"
+          fi ;;
+      esac
+
+      local -a _ud=()
+      local _sup=",$supplied,"
+      local _f
+      for _f in preset port tier tag ech; do
+        case "$_sup" in *",$_f,"*) ;; *) _ud+=("$_f") ;; esac
+      done
+      if [[ "$_esec" == "reality" ]]; then
+        case "$_sup" in *",dest,"*) ;; *) _ud+=(dest) ;; esac
+        case "$_sup" in *",reality_key,"*|*",reality_pub,"*) ;; *) _ud+=(reality_keypair) ;; esac
+      elif [[ "$_esec" == "tls" ]]; then
+        case "$_sup" in *",cert,"*) ;; *) _ud+=(cert) ;; esac
+        case "$_sup" in *",domain,"*) ;; *) _ud+=(domain) ;; esac
+      fi
+      if [[ "$_etr" == "xhttp" ]]; then
+        case "$_sup" in *",xhttp_mode,"*) ;; *) _ud+=(xhttp_mode) ;; esac
+      fi
+      case "$proto" in
+        vless|vmess)       case "$_sup" in *",uuid,"*) ;; *) _ud+=(uuid) ;; esac ;;
+        trojan|hysteria2)  case "$_sup" in *",password,"*) ;; *) _ud+=(password) ;; esac ;;
+        shadowsocks)
+          case "$_sup" in *",method,"*) ;; *) _ud+=(method) ;; esac
+          case "$_sup" in *",password,"*) ;; *) _ud+=(password) ;; esac ;;
+        socks|http)
+          case "$_sup" in *",user,"*) ;; *) _ud+=(user) ;; esac
+          case "$_sup" in *",password,"*) ;; *) _ud+=(password) ;; esac ;;
+      esac
+      local _udcsv; _udcsv="$(IFS=,; printf '%s' "${_ud[*]:-}")"
+
+      emit "$(python3 - \
+        "$_service" "$_udcsv" "$_etr" "$_esec" "$_eflow" "$_eenh" \
+        "${preset:-}" "${tier:-}" "$masked" "$overridden" "$efftsv" \
+        "${data#OK$'\t'}" <<'PY'
 import json, sys
-d = json.load(sys.stdin); d["service"] = sys.argv[1]
-print(json.dumps(d, ensure_ascii=False))' "$_service")" "created" ;;
+
+(service, udcsv, etr, esec, eflow, eenh, preset, tier, masked,
+ overridden, efftsv) = sys.argv[1:12]
+d = json.loads(sys.argv[12])     # 数据走 argv: stdin 已被 heredoc 程序占用
+d["service"] = service
+d["used_defaults"] = [x for x in udcsv.split(",") if x]
+# effective = 这次**实际生效**的字段: proto/port/tag 用内核回来的真实值
+# （端口可能是内核自动挑的、tag 可能是内核自动命名的），其余用合并后的入参 +
+# 由预置派生的只读值。凭据一律不回显（"<auto>"/"<provided>"）。
+eff = {"proto": d.get("protocol"), "preset": preset or "1",
+       "port": d.get("port"), "tier": tier or "cdn",
+       "tag": d.get("node")}
+for k, v in (("transport", etr), ("security", esec), ("flow", eflow), ("enh", eenh)):
+    if v:
+        eff[k] = v
+# 调用方显式给的非密字段（proto/port/tier/tag 已在上面用内核回来的真实值，这里只补
+# 其余：domain/dest/cert/xhttp_mode/ech/method/user …）
+for line in (efftsv or "").splitlines():
+    k, _, v = line.partition("\t")
+    if k and k not in ("proto", "port", "tier", "tag") and v != "":
+        eff[k] = v
+try:
+    eff.update(json.loads(masked) if masked else {})
+except Exception:
+    pass
+# 预置决定的那几项"内核会替你生成"的值：只在真的相关时出现
+if esec == "reality":
+    eff.setdefault("reality_key", "<auto>")
+    eff.setdefault("reality_pub", "<auto>")
+elif esec == "tls" and not eff.get("cert"):
+    eff["cert"] = "<auto>"
+d["effective"] = eff
+meta = {"schema": 1, "project": "xray"}
+if overridden:
+    # 后写者赢: 简写覆盖了 params 的同名键 —— 回执必须说清是哪几个
+    meta["merged"] = [x for x in overridden.split(",") if x]
+d["meta"] = meta
+print(json.dumps(d, ensure_ascii=False))
+PY
+)" "created" ;;
     *)
       local why="$data"
       [[ "$why" == ERR$'\t'* ]] && why="${why#ERR$'\t'}"
@@ -2193,6 +2885,7 @@ case "$CMD" in
       node)
         act="${1:-}"; shift || true
         case "$act" in
+          schema) cmd_server_node_schema "$@" ;;
           remove) cmd_server_node_remove "$@" ;;
           create) cmd_server_node_create "$@" ;;
           export) cmd_server_node_export "$@" ;;
