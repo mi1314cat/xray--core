@@ -184,11 +184,26 @@ cmd_capabilities() {
   else
     vreason="服务端 conf/ 目录不存在（未安装）"
   fi
+  # upgrade 的真实前提是「本机有一份可调用的 bin/xray_install.sh」：
+  # 那就是面板「安装/更新内核」(xray-panel.sh:665) 的同一个入口。
+  # 没有它就如实报 supported:false（能力表不撒谎），并说明缺什么。
+  local upgrade_ok="false" upgrade_entry="" ureason=""
+  if [[ -d "$ROOT/conf" ]]; then
+    for c in "$ROOT/bin/xray_install.sh" "$_script_dir/bin/xray_install.sh"; do
+      [[ -f "$c" ]] && { upgrade_ok="true"; upgrade_entry="$c"; break; }
+    done
+    [[ "$upgrade_ok" == "true" ]] || \
+      ureason="缺少 bin/xray_install.sh（唯一的非交互升级入口；install.sh server update 只进交互式面板）"
+  else
+    ureason="服务端 conf/ 目录不存在（未安装）"
+  fi
   emit "$(python3 - "$role" "$has_client" "$remove_ok" "$SCHEMA" "$CLIENT_PREFIX" \
                           "$create_ok" "$create_protos" "$validate_ok" \
-                          "$export_ok" "$xray_bin" "$vreason" <<'PY'
+                          "$export_ok" "$xray_bin" "$vreason" \
+                          "$upgrade_ok" "$upgrade_entry" "$ureason" <<'PY'
 import json, sys
-role, hc, hs, schema, cprefix, cok, cprotos, vok, eok, kbin, vreason = sys.argv[1:12]
+role, hc, hs, schema, cprefix, cok, cprotos, vok, eok, kbin, vreason, \
+    uok, uentry, ureason = sys.argv[1:15]
 b = lambda s: s == "true"
 protos = [p for p in (cprotos or "").split(",") if p]
 print(json.dumps({
@@ -209,6 +224,15 @@ print(json.dumps({
     "client.apply":  {"supported": b(hc), "since": 1 if b(hc) else None},
     "client.check":  {"supported": b(hc), "since": 1 if b(hc) else None},
     "server.nodes":  {"supported": b(hs), "since": 1 if b(hs) else None},
+    # upgrade：备份(二进制+conf/+单元) → 调 bin/xray_install.sh → 真实状态验证
+    # (is-active / 端口三态 / xray run -test) → 失败自动回滚 → upgrade-history.jsonl。
+    # 只装 latest：本仓入口没有版本参数，所以 --to 只接"等于 latest"的请求。
+    "server.upgrade": ({"supported": True, "since": 1, "json": True,
+                        "entry": uentry, "modes": ["--to", "--dry-run", "--status"],
+                        "auto_rollback": True, "journal": "upgrade-history.jsonl",
+                        "verify": ["unit_active", "port_listening", "config_valid"],
+                        "pinnable": False} if b(uok) else
+                       {"supported": False, "reason": ureason or "缺少升级入口"}),
     # create 由 conf/mknode.sh 的 argv 前端实现：UUID/密码/自签证书/REALITY 密钥对
     # 全部自动生成；落盘后走 deploy.py 的 kernel_check（xray run -test），失败删片段。
     "server.node.create": ({"supported": True, "since": 1, "protocols": protos,
@@ -781,12 +805,9 @@ PY
 # 服务单元是否存在。看文件而不是 `systemctl list-unit-files` ——
 # 后者在本机要 7.5 秒 (dbus 探测), 而 create 是会被 PCC 连续调用的命令。
 _kctl_has_unit() { # <unit 名, 如 xrayls.service>
-  local u="${1:-xrayls.service}" d
-  [[ -n "${KCTL_UNIT_DIR:-}" && -f "$KCTL_UNIT_DIR/$u" ]] && return 0
-  for d in /etc/systemd/system /run/systemd/system /lib/systemd/system            /usr/lib/systemd/system /usr/local/lib/systemd/system; do
-    [[ -f "$d/$u" ]] && return 0
-  done
-  return 1
+  # 实现见 _kctl_unit_path（升级要备份/还原单元文件，需要具体路径）：
+  # 搜索目录只留一份，免得两处端口清单漂移。
+  _kctl_unit_path "${1:-xrayls.service}" >/dev/null
 }
 
 # 端口是否在监听 —— **三态**而非布尔: 0=在听 / 1=确认不在听 / 2=本机测不了。
@@ -1118,6 +1139,1000 @@ print(json.dumps(d, ensure_ascii=False))' "$_service")" "created" ;;
   esac
 }
 
+# =============================================================== server upgrade
+# `kctl.sh server upgrade [--to <ver>] [--dry-run] [--status] --json`
+#
+# 契约：handoff/design-2026-12-09/UPGRADE-CONTRACT.md
+# 用户原话：「更新内核导致无法运行时要自动回退、明确告诉我是升级导致的、
+#           有日志、Web 能看到。」
+#
+# 三条不许妥协的规矩（契约「铁律」）：
+#   1. 先备份再动：二进制 + conf/ + 单元文件；备份不成就**不升级**（fail-closed）。
+#   2. 验证必须来自真实状态：`systemctl is-active`、单元该有的端口真的在听
+#      （`_kctl_port_probe` 三态：测不了 ≠ 没在听）、内核自己
+#      `xray run -test -confdir` 的退出码。任一项不过 → 自动回滚 → **再验一次**。
+#   3. 回滚失败不许假装：state=failed + ROLLBACK_FAILED + 人话说"需要人工介入"。
+#
+# ★ 升级动作**不另造下载器**：唯一入口是仓库既有的 `bin/xray_install.sh`
+#   （面板 xray-panel.sh:665 的「安装/更新内核」调的就是它；`install.sh
+#   server update` 只是 exec 进**交互式**面板，无人值守用不了，所以不用它）。
+#   本文件不下载、不解压、不校验任何内核包 —— 那部分只有一份实现，在安装器里。
+#
+# ★ 为什么整块塞在 kctl.sh 而不放 tools/：install.sh 的 kctl_land() 只把
+#   **kctl.sh 这一个文件**落到安装根（install.sh:495-556）。放到 tools/ 的
+#   辅助文件在生产机上根本不存在 —— 那样写出来的命令只在开发机上能用。
+#
+# ★ 三个"假的成功"这里必须挡住：
+#   ① 端口"测不了"当成"在听" → 不判死（三态），但不给 true；
+#   ② 升级前服务就已经不健康 → 回滚后 message 必须说清"不是升级造成的"
+#      （归因不能栽赃，见 `_kctl_upgrade_preexisting_note`）；
+#   ③ 安装器退出码 0 但版本没变 / 没装到 --to 指定的版本 → 不当成功。
+
+# 系统里那个单元文件在哪（找不到就返回 1）。`_kctl_has_unit` 实现同一件事，
+# 这里多返回路径 —— 备份/还原单元文件需要具体路径。
+_kctl_unit_path() { # <unit 名> -> 绝对路径
+  local u="${1:-xrayls.service}" d
+  [[ -n "${KCTL_UNIT_DIR:-}" && -f "$KCTL_UNIT_DIR/$u" ]] && { printf '%s' "$KCTL_UNIT_DIR/$u"; return 0; }
+  for d in /etc/systemd/system /run/systemd/system /lib/systemd/system \
+           /usr/lib/systemd/system /usr/local/lib/systemd/system; do
+    [[ -f "$d/$u" ]] && { printf '%s' "$d/$u"; return 0; }
+  done
+  return 1
+}
+
+# 单元的 ExecStart 指向的二进制 —— "正在跑的那个"，比任何路径猜测都权威。
+_kctl_unit_execstart() { # <unit> -> 可执行文件路径
+  local u="${1:-xrayls.service}" line="" f=""
+  line="$(systemctl show -p ExecStart --value "$u" 2>/dev/null)"
+  f="$(printf '%s' "$line" | sed -n 's/.*path=\([^ ;]*\).*/\1/p' | head -1)"
+  if [[ -z "$f" ]]; then
+    f="$(_kctl_unit_path "$u" 2>/dev/null || true)"
+    [[ -n "$f" ]] && f="$(sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' "$f" 2>/dev/null | head -1)"
+  fi
+  [[ -n "$f" ]] || return 1
+  f="${f#[-@:+!]}"                      # ExecStart=-/path（容错前缀）要去掉
+  printf '%s' "$f"
+}
+
+# 单元实际加载的配置目录（-confdir）。升级/验证都按**单元读的那个目录**，
+# 不按 $ROOT/conf 猜 —— 自定义安装位置时两者可能不同。
+_kctl_unit_confdir() { # <unit> -> 路径
+  local u="${1:-xrayls.service}" line="" d=""
+  line="$(systemctl show -p ExecStart --value "$u" 2>/dev/null)"
+  if [[ -z "$line" ]]; then
+    local p; p="$(_kctl_unit_path "$u" 2>/dev/null || true)"
+    [[ -n "$p" ]] && line="$(cat "$p" 2>/dev/null)"
+  fi
+  d="$(printf '%s' "$line" | grep -o -- '-confdir[= ][^ ;"]*' | head -1 | sed 's/^-confdir[= ]//')"
+  [[ -n "$d" ]] || return 1
+  printf '%s' "$d"
+}
+
+# 内核二进制：XRAY_BIN → 单元 ExecStart → $XRAY_BASE/xrayls → $ROOT/xrayls → ...
+_kctl_kernel_bin() {
+  local c
+  if _kctl_has_unit "xrayls.service"; then
+    c="$(_kctl_unit_execstart "xrayls.service" 2>/dev/null || true)"
+    [[ -n "$c" && -x "$c" ]] && { printf '%s' "$c"; return 0; }
+  fi
+  for c in "${XRAY_BIN:-}" "${XRAY_BASE:-}/xrayls" "$ROOT/xrayls" \
+           "$ROOT/bin/xray" /usr/local/bin/xray /usr/bin/xray; do
+    [[ -n "$c" && -x "$c" ]] && { printf '%s' "$c"; return 0; }
+  done
+  return 1
+}
+
+# 内核版本。xray 两种写法都吃过（`version` 与 `-version`），都试。
+_kctl_kernel_version() { # <bin> -> 版本号（拿不到打 unknown 并返回 1）
+  local b="${1:-}" v=""
+  [[ -n "$b" && -x "$b" ]] || { printf 'unknown'; return 1; }
+  v="$(timeout 15 "$b" version 2>/dev/null | head -1 | awk '{print $2; exit}')"
+  [[ -z "$v" ]] && v="$(timeout 15 "$b" -version 2>/dev/null | head -1 | awk '{print $2; exit}')"
+  [[ -z "$v" ]] && { printf 'unknown'; return 1; }
+  printf '%s' "$v"
+  return 0
+}
+
+# 远端 latest 版本号。★ **从安装器自己的源码里取出 URL**（XRAY_REPO_API），
+# 不在这里抄一份 —— 抄一份就是第二份真相，早晚和安装器漂移。
+# 拿不到就返回 1（离线/限流）：这不是失败，只是"目标版本未知"。
+_kctl_upgrade_latest_version() { # <installer 路径> -> stdout 版本号
+  # 返回：0=拿到 / 1=没有安装器文件 / 2=安装器里没有 latest 地址 / 7=查询失败
+  local inst="${1:-}" api="" tag=""
+  [[ -n "$inst" && -f "$inst" ]] || return 1
+  api="$(grep -oE 'https?://[A-Za-z0-9._:/-]+/releases/latest' "$inst" 2>/dev/null | head -1)"
+  [[ -n "$api" ]] || return 2
+  tag="$(curl -fsSL --max-time 12 "$api" 2>/dev/null | grep -m1 '"tag_name"' | cut -d'"' -f4)"
+  tag="${tag#v}"
+  [[ "$tag" =~ ^[0-9][0-9A-Za-z._-]*$ ]] || return 7
+  printf '%s' "$tag"
+  return 0
+}
+
+# conf 里声明的 inbound 端口（只认数字端口，区间/占位不猜）。
+# 每行 "端口<TAB>tcp|udp<TAB>tag"；端口去重。
+_kctl_upgrade_ports() { # <confdir>
+  python3 - "${1:-}" <<'PY'
+import glob, json, os, sys
+confdir = sys.argv[1] if len(sys.argv) > 1 else ""
+rows, seen = [], set()
+files = sorted(glob.glob(os.path.join(confdir, "*.json"))) if confdir else []
+for path in files:
+    try:
+        doc = json.load(open(path, encoding="utf-8"))
+    except Exception:
+        continue
+    if not isinstance(doc, dict):
+        continue
+    base = os.path.basename(path)[:-5]
+    for ib in (doc.get("inbounds") or []):
+        if not isinstance(ib, dict):
+            continue
+        port = ib.get("port")
+        if isinstance(port, str) and port.isdigit():
+            port = int(port)
+        if not isinstance(port, int) or not (0 < port < 65536):
+            continue                      # 端口区间 / "env.PORT" 之类：不猜
+        kind = "udp" if str(ib.get("protocol") or "") in ("wireguard", "hysteria2", "tuic") else "tcp"
+        tag = str(ib.get("tag") or base)
+        key = (port, kind, tag)
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append((port, kind, tag))
+for port, kind, tag in rows:
+    print("%d\t%s\t%s" % (port, kind, tag))
+PY
+}
+
+# ---------------------------------------------------------------- 验证（真实状态）
+# 打印一行紧凑 JSON：
+#   unit_active   null=不适用 / true / false
+#   port_listening null=测不了或不适用 / true / false
+#   config_valid  「xray run -test -confdir」退出码
+#   healthy       三项里"必判项"是否全过；failed[] 说明哪几项没过（归因用）
+#
+# 判据口径（与 `server config validate` 的差别，故意的）：
+#   validate 是**只读诊断**，口径是 rc==0 且输出里有 "Configuration OK."；
+#   这里要做"要不要自动回滚"的决定，用**内核自己的退出码**为准（安装器
+#   xray_install.sh:458 也是这么判的）—— 各版本 xray 的成功横幅不统一，
+#   按横幅判会在正常升级上误触发回滚，那是拿用户的可用性换死板。
+#
+# 端口三态复用 `_kctl_port_probe`：1="确认不在听" 才算异常；2="本机测不了"
+# （容器里没有 netlink / /proc/net 是空的）不判死，只如实标 null。
+_kctl_upgrade_verify_json() { # <confdir> <bin> <unit> -> 单行 JSON
+  local conf="${1:-}" bin="${2:-}" unit="${3:-xrayls.service}"
+  local upath="" uexist=0 uactive=""
+  upath="$(_kctl_unit_path "$unit" 2>/dev/null || true)"
+  [[ -n "$upath" ]] && uexist=1
+  if (( uexist )); then
+    uactive="$(timeout 20 systemctl is-active "$unit" 2>/dev/null | tr -d '[:space:]')"
+    [[ -n "$uactive" ]] || uactive="unknown"
+  fi
+  local rows="" probes="" p k t rc
+  rows="$(_kctl_upgrade_ports "$conf" 2>/dev/null || true)"
+  while IFS=$'\t' read -r p k t; do
+    [[ -n "${p:-}" ]] || continue
+    _kctl_port_probe "$p" "$k"; rc=$?
+    probes="${probes}${p}:${k}:${rc}:${t};"
+  done <<< "$rows"
+  local crc=1 ctail=""
+  if [[ -z "$bin" ]]; then
+    crc=127; ctail="找不到内核二进制：无法执行 xray run -test"
+  elif [[ ! -x "$bin" ]]; then
+    crc=126; ctail="内核二进制不可执行：$bin"
+  elif [[ ! -d "$conf" ]]; then
+    crc=126; ctail="配置目录不存在：$conf"
+  else
+    # stderr 并进 stdout：内核自己的行序保留，末尾就是结论
+    ctail="$(timeout 120 "$bin" run -test -confdir "$conf" 2>&1)"; crc=$?
+  fi
+  python3 - "$uexist" "$uactive" "$unit" "$conf" "$bin" "$probes" "$crc" "$ctail" <<'PY'
+import json, sys
+uexist, uactive, unit, conf, binp, probes, crc, ctail = sys.argv[1:9]
+uexist = (uexist == "1")
+try:
+    crc = int(crc)
+except Exception:
+    crc = 1
+ports = []
+for item in (probes or "").split(";"):
+    if not item:
+        continue
+    parts = item.split(":")
+    if len(parts) < 4:
+        continue
+    port, kind, rc, tag = parts[0], parts[1], parts[2], ":".join(parts[3:])
+    ports.append({"port": int(port) if port.isdigit() else port,
+                  "kind": kind,
+                  "probe": int(rc) if rc.lstrip("-").isdigit() else -1,
+                  "tag": tag})
+notes = []
+unit_active = None
+if uexist:
+    unit_active = (uactive == "active")
+    if not unit_active:
+        notes.append("unit %s 当前是 %s（不是 active）" % (unit, uactive or "unknown"))
+else:
+    notes.append("本机没有 %s 单元文件：不重启服务，unit/端口两项不据此判死" % unit)
+
+rs = [p["probe"] for p in ports]
+port_listening = None
+if not ports:
+    notes.append("conf 里没有带数字端口的 inbound：无法做端口断言")
+elif any(r == 1 for r in rs):
+    port_listening = False
+    notes.append("端口未监听：%s" % ", ".join(str(p["port"]) for p in ports if p["probe"] == 1))
+elif all(r == 0 for r in rs):
+    port_listening = True
+elif all(r == 2 for r in rs):
+    notes.append("本机测不了端口监听状态（无 netlink / 无 /proc/net）：不判死")
+else:
+    notes.append("部分端口测不了、只有部分是确定的：不据此判死")
+if port_listening is False and not uexist:
+    port_listening = None
+    notes.append("没有 systemd 单元，端口不在听不能归因于升级：不判死")
+
+config_valid = (crc == 0)
+if not config_valid:
+    notes.append("xray run -test 退出码 %d" % crc)
+failed = []
+if unit_active is False:
+    failed.append("unit")
+if port_listening is False:
+    failed.append("port")
+if not config_valid:
+    failed.append("config")
+print(json.dumps({"unit_active": unit_active,
+                  "port_listening": port_listening,
+                  "config_valid": config_valid,
+                  "healthy": not failed,
+                  "failed": failed,
+                  "unit": unit,
+                  "unit_exists": uexist,
+                  "unit_state": (uactive or None) if uexist else None,
+                  "confdir": conf,
+                  "kernel_bin": binp or None,
+                  "config_rc": crc,
+                  "config_output_tail": (ctail or "").strip()[-600:],
+                  "ports": ports,
+                  "notes": notes}, ensure_ascii=False))
+PY
+}
+
+# 失败判据的人话（message 里必须说清"哪项 verify 没过"）
+_kctl_upgrade_failed_desc() { # <verify-json>
+  printf '%s' "${1:-}" | python3 -c '
+import json, sys
+raw = sys.stdin.read().strip()
+try:
+    d = json.loads(raw) if raw else {}
+except Exception:
+    d = {}
+names = {"unit": "unit xrayls 未 active", "port": "端口未监听",
+         "config": "xray run -test 未通过"}
+failed = list(d.get("failed") or [])
+if not failed:
+    for k, v in (("unit", d.get("unit_active")), ("port", d.get("port_listening")),
+                 ("config", d.get("config_valid"))):
+        if v is False:
+            failed.append(k)
+print("、".join(names.get(x, x) for x in failed) or "未知项")' 2>/dev/null || printf '未知项'
+}
+
+# 升级前就有的问题要单独点出来 —— 否则一次"本来就坏"的状态会被算成升级的锅。
+# 只在"同一项升级前后都不通过"时给附注。
+_kctl_upgrade_preexisting_note() { # <pre-json> <post-json>
+  printf '%s\n%s\n' "${1:-}" "${2:-}" | python3 -c '
+import json, sys
+lines = sys.stdin.read().split("\n")
+def load(s):
+    try:
+        return json.loads(s) if s.strip() else {}
+    except Exception:
+        return {}
+pre, post = load(lines[0]), load(lines[1]) if len(lines) > 1 else {}
+names = {"unit": "unit 未 active", "port": "端口未监听", "config": "xray run -test 未通过"}
+both = [x for x in (post.get("failed") or []) if x in (pre.get("failed") or [])]
+if not both:
+    print("")
+else:
+    print("；注意：升级前 %s 就已经不通过，该问题不是本次升级造成的" %
+          "、".join(names.get(x, x) for x in both))' 2>/dev/null || true
+}
+
+# 等端口起来（只等，不下结论；结论一律由 verify 给）
+_kctl_upgrade_wait_ports() { # <confdir> [tries]
+  local conf="${1:-}" tries="${2:-20}" i rows p k t rc pending
+  rows="$(_kctl_upgrade_ports "$conf" 2>/dev/null || true)"
+  [[ -n "$rows" ]] || return 0
+  for ((i = 0; i < tries; i++)); do
+    pending=0
+    while IFS=$'\t' read -r p k t; do
+      [[ -n "${p:-}" ]] || continue
+      _kctl_port_probe "$p" "$k"; rc=$?
+      (( rc == 1 )) && pending=1
+    done <<< "$rows"
+    (( pending == 0 )) && return 0
+    sleep 0.5
+  done
+  return 0
+}
+
+# 重启单元：0=已重启 1=重启失败 2=本机没有这个单元（不适用，不是失败）
+_kctl_upgrade_restart() { # <unit>
+  local unit="${1:-xrayls.service}" i st
+  _kctl_has_unit "$unit" || return 2
+  timeout 90 systemctl restart "$unit" >/dev/null 2>&1 || return 1
+  for i in $(seq 1 20); do
+    st="$(timeout 10 systemctl is-active "$unit" 2>/dev/null | tr -d '[:space:]')"
+    [[ "$st" == "active" ]] && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+# 还原备份。**只覆盖备份里有的文件，不删除升级期间新增的文件** ——
+# 回滚是"退回去"，不是"删掉用户这期间建的东西"（铁律 5：不删用户数据）。
+# 代价是"新版本多写进去的坏片段会留下来"，这种情形由回滚后的**再验证**发现，
+# 然后如实报 ROLLBACK_FAILED（宁可报需要人工介入，也不悄悄 rm 用户的 conf）。
+_kctl_upgrade_restore() { # <backupdir> <bin> <confdir> <unit> <unitpath>
+  local bdir="$1" bin="$2" conf="$3" unit="${4:-}" upath="${5:-}"
+  local restored="" err="" bb=""
+  KCTL_UPGRADE_RESTORED=""
+  KCTL_UPGRADE_RESTORE_ERR=""
+  bb="$(ls -1 "$bdir/bin" 2>/dev/null | head -1)"
+  if [[ -n "$bb" && -n "$bin" ]]; then
+    if cp -f "$bdir/bin/$bb" "$bin" 2>/dev/null; then
+      chmod +x "$bin" 2>/dev/null || true
+      restored="${restored}binary,"
+    else
+      err="二进制写不回 $bin"
+    fi
+  elif [[ -n "$bb" ]]; then
+    err="备份里有内核二进制，但升级前没有可还原的路径"
+  fi
+  if [[ -z "$err" && -d "$bdir/conf" ]]; then
+    mkdir -p "$conf" 2>/dev/null || true
+    if cp -a "$bdir/conf/." "$conf/" 2>/dev/null; then
+      restored="${restored}conf,"
+    else
+      err="配置目录写不回 $conf"
+    fi
+  fi
+  if [[ -z "$err" && -n "$upath" && -f "$bdir/unit/$unit" ]]; then
+    if cp -f "$bdir/unit/$unit" "$upath" 2>/dev/null; then
+      restored="${restored}unit,"
+      timeout 60 systemctl daemon-reload >/dev/null 2>&1 || true
+    else
+      err="单元文件写不回 $upath"
+    fi
+  fi
+  KCTL_UPGRADE_RESTORED="${restored%,}"
+  KCTL_UPGRADE_RESTORE_ERR="$err"
+  [[ -z "$err" ]]
+}
+
+# 升级备份只留最近 5 份（一个二进制 30-40MB；与 bin/xray_install.sh 的
+# CORE_BACKUP_KEEP=5 同一口径）。删的是**我们自己生成的升级备份**，不是用户数据。
+_kctl_upgrade_prune_backups() { # [keep]
+  local keep="${1:-5}" dir="$ROOT/backup/upgrade" n=0 d
+  [[ -d "$dir" ]] || return 0
+  while IFS= read -r d; do
+    [[ -n "$d" ]] || continue
+    n=$((n + 1))
+    (( n > keep )) && rm -rf "$d" 2>/dev/null
+  done < <(ls -1dt "$dir"/* 2>/dev/null)
+  return 0
+}
+
+# ---------------------------------------------------- 结果组装 / 升级日志（写盘）
+# 分隔符用 TAB 的 key/value 暂存文件：结果字段多（含两个嵌套 JSON），
+# 用 bash 拼 JSON 迟早被引号咬；用 argv 又要 20 个位置参数。
+_KCTL_UP_FILE=""
+_kctl_up_reset() {
+  _KCTL_UP_FILE="$(mktemp -t kctl-upgrade-kv.XXXXXX 2>/dev/null)" \
+    || _KCTL_UP_FILE="/tmp/.kctl-upgrade-kv.$$"
+  : > "$_KCTL_UP_FILE" 2>/dev/null || true
+}
+_kctl_up_set() { # <key> <value>
+  local k="$1" v="${2:-}"
+  v="$(printf '%s' "$v" | tr '\n\t' '  ')"   # 值里绝不能带 TAB/换行（TSV）
+  printf '%s\t%s\n' "$k" "$v" >> "$_KCTL_UP_FILE" 2>/dev/null || true
+}
+
+# 组装最终 data + 追加一行升级日志 + 输出 "code<TAB>exit<TAB>message<TAB>data"
+# 日志字段严格按契约：ts/from/to/state/cause/verify/backup/actor，
+# 保留最近 50 条（超了滚动删最旧），**永不清空** —— 这是"这个项目需要更新"的证据链。
+_kctl_upgrade_emit() {
+  local out="" code="" ec="" msg="" data=""
+  out="$(python3 - "$_KCTL_UP_FILE" <<'PY'
+import json, os, sys, time
+
+kvpath = sys.argv[1]
+kv = {}
+try:
+    with open(kvpath, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if not line:
+                continue
+            k, _, v = line.partition("\t")
+            kv[k] = v
+except OSError:
+    kv = {}
+
+
+def g(key, default=""):
+    v = kv.get(key)
+    return default if v is None else v
+
+
+def jload(raw):
+    raw = (raw or "").strip()
+    if not raw or raw == "null":
+        return None
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
+
+
+verify = jload(g("verify"))
+if not isinstance(verify, dict):
+    verify = {}
+pre = jload(g("pre_verify"))
+state = g("state") or "failed"
+frm = g("from") or "unknown"
+to = g("to") or "unknown"
+bdir = g("backup")
+journal = g("journal")
+try:
+    now = int(g("ts") or 0)
+except Exception:
+    now = 0
+if not now:
+    now = int(time.time())
+steps = [s for s in (g("steps") or "").split(",") if s]
+
+data = {"kernel": "xray", "from": frm, "to": to, "state": state,
+        "backup": bdir or None, "steps": steps, "verify": verify,
+        "journal": journal or None, "ts": now}
+if isinstance(pre, dict):
+    data["pre_verify"] = pre
+for key in ("upgrade_path", "install_log"):
+    if g(key):
+        data[key] = g(key)
+if g("duration"):
+    try:
+        data["duration_s"] = round(float(g("duration")), 2)
+    except Exception:
+        pass
+if g("changed") in ("0", "1"):
+    data["changed"] = (g("changed") == "1")
+if g("cause") == "upgrade":
+    data["cause"] = "upgrade"
+if g("rolled_back_to"):
+    data["rolled_back_to"] = g("rolled_back_to")
+    data["rolled_back"] = (g("rolled_back") == "1")
+    data["cause"] = g("cause") or "upgrade"
+if g("rollback_ok") in ("0", "1"):
+    data["rollback"] = {"ok": (g("rollback_ok") == "1"),
+                        "restored": [x for x in (g("restored") or "").split(",") if x],
+                        "error": g("rollback_error") or None}
+rv = jload(g("rollback_verify"))
+if isinstance(rv, dict) and "rollback" in data:
+    data["rollback"]["verify"] = rv
+if g("setup_error"):
+    data["reason"] = g("setup_error")
+
+rec = {"ts": now, "from": frm, "to": to, "state": state,
+       "cause": g("cause") or ("ok" if state == "ok" else ""),
+       "verify": {k: verify.get(k) for k in
+                  ("unit_active", "port_listening", "config_valid")},
+       "backup": bdir or "", "actor": g("actor") or "kctl"}
+jerr = ""
+if journal:
+    try:
+        old = []
+        if os.path.isfile(journal):
+            with open(journal, encoding="utf-8", errors="replace") as fh:
+                old = [x.rstrip("\n") for x in fh if x.strip()]
+        old.append(json.dumps(rec, ensure_ascii=False))
+        if len(old) > 50:
+            old = old[-50:]                 # 滚动保留最近 50 条，永不整体清空
+        os.makedirs(os.path.dirname(journal) or ".", exist_ok=True)
+        tmp = journal + ".kctl-tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(old) + "\n")
+        os.replace(tmp, journal)
+    except Exception as exc:               # 日志写不进去不能吃掉升级结论
+        jerr = str(exc)[:200]
+if jerr:
+    data["journal_error"] = jerr
+
+code = g("code") or ("OK" if state == "ok" else "INTERNAL")
+ec = g("exit") or ("0" if code == "OK" else "1")
+msg = g("msg") or ("upgraded %s → %s" % (frm, to) if state == "ok" else "upgrade failed")
+print("\t".join([code, ec, msg.replace("\t", " "),
+                 json.dumps(data, ensure_ascii=False)]))
+PY
+)" || out=""
+  if [[ -z "$out" ]]; then
+    JSON=1; _json_fail INTERNAL "升级结果组装失败（内部错误）" "null" 1
+  fi
+  IFS=$'\t' read -r code ec msg data <<< "$out"
+  local jf="$_KCTL_UP_FILE"
+  [[ -n "$jf" ]] && rm -f "$jf" 2>/dev/null
+  if [[ "$code" == "OK" ]]; then
+    emit "$data" "$msg"
+  else
+    JSON=1; _json_fail "$code" "$msg" "$data" "$ec"
+  fi
+}
+
+# ------------------------------------------------------------------ --status
+# 只读升级日志，**不执行任何升级**。面板靠它回答"上次升级怎么了"。
+cmd_server_upgrade_status() {
+  local journal="$ROOT/upgrade-history.jsonl" bin="" cur="unknown"
+  bin="$(_kctl_kernel_bin 2>/dev/null || true)"
+  [[ -n "$bin" ]] && cur="$(_kctl_kernel_version "$bin" 2>/dev/null || printf 'unknown')"
+  local data="" msg="ok"
+  data="$(python3 - "$journal" "$cur" <<'PY'
+import json, os, sys
+path, cur = sys.argv[1], sys.argv[2]
+recs = []
+if os.path.isfile(path):
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue                    # 半截行（写盘被打断）不该让整条命令失败
+            if isinstance(d, dict):
+                recs.append(d)
+print(json.dumps({"kernel": "xray", "current": cur or "unknown",
+                  "journal": path, "count": len(recs),
+                  "last": recs[-1] if recs else None,
+                  "history": recs[-20:]}, ensure_ascii=False))
+PY
+)" || data=""
+  [[ -n "$data" ]] || { JSON=1; _json_fail INTERNAL "读取升级日志失败: $journal" "null" 1; }
+  [[ -s "$journal" ]] || msg="还没有任何升级记录"
+  emit "$data" "$msg"
+}
+
+# ------------------------------------------------------------- server upgrade
+cmd_server_upgrade() {
+  local to="" dry=0 want_status=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --to)      _need_val "$1" "$#" "${2:-}"; to="$2";   shift 2 ;;
+      --dry-run) dry=1;        shift ;;
+      --status)  want_status=1; shift ;;
+      --json)    JSON=1;       shift ;;
+      *) JSON=1; _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2 ;;
+    esac
+  done
+  [[ -d "$ROOT/conf" ]] || { JSON=1; _json_fail UNSUPPORTED "服务端未安装（缺少 conf/ 目录）" "null" 3; }
+  if [[ -n "$to" && ! "$to" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]]; then
+    JSON=1; _json_fail INVALID_ARGUMENT "版本号不合法: $to（只要 0-9A-Za-z . _ -）" "null" 2
+  fi
+  if (( want_status )); then
+    if [[ -n "$to" || $dry -eq 1 ]]; then
+      JSON=1; _json_fail INVALID_ARGUMENT "--status 只读日志，不能与 --to/--dry-run 同时使用" "null" 2
+    fi
+    cmd_server_upgrade_status
+    return 0
+  fi
+  _kctl_upgrade_execute "$to" "$dry"
+}
+
+_kctl_upgrade_execute() { # <to> <dry-run>
+  local to="${1:-}" dry="${2:-0}"
+  local unit="xrayls.service" journal="$ROOT/upgrade-history.jsonl"
+  local bin="" conf="" upath="" installer="" entry="bin/xray_install.sh"
+  local from="unknown" target="" target_known=0
+  local actor="${KCTL_ACTOR:-${PCC_ACTOR:-kctl}}"
+
+  actor="$(printf '%s' "$actor" | tr -d '\t\n\r' | cut -c1-64)"
+  [[ -n "$actor" ]] || actor="kctl"
+  bin="$(_kctl_kernel_bin 2>/dev/null || true)"
+  conf="$(_kctl_upgrade_confdir 2>/dev/null || printf '%s' "$ROOT/conf")"
+  upath="$(_kctl_unit_path "$unit" 2>/dev/null || true)"
+  from="$(_kctl_kernel_version "$bin" 2>/dev/null || printf 'unknown')"
+  local c
+  for c in "$ROOT/bin/xray_install.sh" "$_script_dir/bin/xray_install.sh"; do
+    [[ -f "$c" ]] && { installer="$c"; break; }
+  done
+  # ★ target 与 requested 必须分开：target 是"安装器**会**装到的版本"（它自己
+  # 解析的 latest），requested 是用户 --to 要的版本。合成一个变量的话，
+  # 「--to 只能是 latest」那条守卫就永远成立不了 —— 实测踩过：--to 26.99.99
+  # 会照样跑升级，然后拿 26.99.99 当"目标版本"记账，等于默认自己能钉版本。
+  local requested="$to" latest="" lrc=0 lerr=""
+  latest="$(_kctl_upgrade_latest_version "$installer")"; lrc=$?
+  case "$lrc" in
+    0) target_known=1 ;;
+    2) lerr="安装器源码里找不到 releases/latest 地址" ;;
+    1) lerr="没有可用的安装器文件" ;;
+    *) lerr="查询 latest 失败（离线 / GitHub 限流 / 返回不可解析）" ;;
+  esac
+  [[ -n "$latest" ]] && target_known=1
+  if [[ -n "$requested" ]]; then target="$requested"; else target="$latest"; fi
+
+  # ---- --dry-run：只报告"能不能升 / 当前·目标版本 / 会重启什么"，一个字节都不动 ----
+  if (( dry )); then
+    local can="true" why=""
+    if [[ -z "$installer" ]]; then
+      can="false"; why="本机找不到 bin/xray_install.sh（仓库唯一的非交互升级入口）"
+    fi
+    if [[ -n "$to" && "$to" != "$from" ]]; then
+      if (( target_known == 0 )); then
+        can="false"
+        why="拿不到远端 latest 版本号（$lerr），无法确认安装器会装到 $to；本仓入口只能装 latest"
+      elif [[ "$latest" != "$to" ]]; then
+        can="false"
+        why="本仓库升级入口只装 GitHub latest（现在是 $latest），要钉到 $to 必须另造下载器 —— 适配层不做"
+      fi
+    fi
+    local ddata=""
+    ddata="$(python3 - "$from" "$target" "$target_known" "$installer" "$entry" \
+                        "$unit" "$upath" "$conf" "$bin" "$journal" "$can" "$why" <<'PY'
+import json, subprocess, sys
+(frm, target, tknown, inst, entry, unit, upath, conf, binp, journal,
+ can, why) = sys.argv[1:13]
+active = None
+if upath:
+    try:
+        active = subprocess.run(["systemctl", "is-active", unit], capture_output=True,
+                                text=True, timeout=20).stdout.strip() or "unknown"
+    except Exception:
+        active = "unknown"
+print(json.dumps({
+    "kernel": "xray", "current": frm,
+    "target": target or None, "target_known": tknown == "1",
+    "can_upgrade": can == "true",
+    "reason": why or None,
+    "upgrade_path": inst or None, "entry": entry,
+    "would": {"backup": "二进制 + %s + 单元文件 %s" % ((conf or "conf/"),
+               ("/" + unit) if upath else "（本机没有）"),
+              "restart": ("systemctl restart " + unit) if upath else "不重启（本机没有该单元）",
+              "download": "由 %s 自己完成（本适配层不下载）" % (entry if inst else "（无入口）"),
+              "verify": "is-active + 端口监听(_kctl_port_probe) + xray run -test -confdir"},
+    "unit": {"name": unit, "exists": bool(upath), "active": active,
+             "confdir": conf, "file": upath or None},
+    "kernel_bin": binp or None,
+    "journal": journal}, ensure_ascii=False))
+PY
+)"
+    [[ -n "$ddata" ]] || { JSON=1; _json_fail INTERNAL "dry-run 组装失败" "null" 1; }
+    if [[ "$can" == "true" ]]; then
+      emit "$ddata" "dry-run: 可以升级"
+    else
+      emit "$ddata" "dry-run: 当前不能升级 —— $why"
+    fi
+    return 0
+  fi
+
+  # ---- 入口缺失：如实报 UNSUPPORTED(3)，绝不假装升级成功 ----
+  if [[ -z "$installer" ]]; then
+    JSON=1
+    _json_fail UNSUPPORTED \
+"本仓库没有可用的非交互升级入口：$ROOT/bin/xray_install.sh 与 $_script_dir/bin/xray_install.sh 都不存在。缺的是 bin/xray_install.sh —— 面板 xray-panel.sh 的「安装/更新内核」调的就是它；install.sh 的 server update 只是 exec 进交互式面板，无人值守跑不了。把 bin/xray_install.sh 放到安装根后重试" \
+      "$(python3 - "$from" "$to" "$conf" "$journal" <<'PY'
+import json, sys
+frm, to, conf, journal = sys.argv[1:5]
+print(json.dumps({"kernel": "xray", "current": frm,
+                  "target": to or None, "state": "failed",
+                  "confdir": conf, "journal": journal,
+                  "missing": "bin/xray_install.sh"}, ensure_ascii=False))
+PY
+)" 3
+  fi
+
+  # ---- --to 的可行性必须在动任何东西之前判死 ----
+  if [[ -n "$to" && "$to" != "$from" ]]; then
+    if (( target_known == 0 )); then
+      JSON=1
+      _json_fail UNSUPPORTED \
+"拿不到远端 latest 版本号（$lerr），无法确认 $installer 会装到 $to。本仓库升级入口只能装 latest —— 要钉版本必须另造下载器，适配层不做。请去掉 --to 或恢复网络后重试" \
+        "$(python3 -c 'import json,sys;print(json.dumps({"kernel":"xray","current":sys.argv[1],"target":sys.argv[2],"target_known":False}))' "$from" "$to")" 3
+    fi
+    if [[ "$latest" != "$to" ]]; then
+      JSON=1
+      _json_fail UNSUPPORTED \
+"$installer 只能装 GitHub latest（现在是 $latest），装不到指定的 $to。要钉版本必须另造下载器 —— 适配层不做（不做假升级）。当前 $from，可直接 server upgrade 升到 $latest" \
+        "$(python3 -c 'import json,sys;print(json.dumps({"kernel":"xray","current":sys.argv[1],"latest":sys.argv[2],"requested":sys.argv[3],"target_known":True}))' "$from" "$latest" "$to")" 3
+    fi
+  fi
+
+  # ---- 已经在目标版本上：不备份、不动，只把当前真实状态报给你 ----
+  if [[ -n "$to" && "$to" == "$from" ]]; then
+    local vnoop; vnoop="$(_kctl_upgrade_verify_json "$conf" "$bin" "$unit")"
+    _kctl_up_reset
+    _kctl_up_set code OK; _kctl_up_set exit 0; _kctl_up_set state ok
+    _kctl_up_set from "$from"; _kctl_up_set to "$from"
+    _kctl_up_set changed 0; _kctl_up_set cause ""
+    _kctl_up_set verify "$vnoop"; _kctl_up_set pre_verify "$vnoop"
+    _kctl_up_set backup ""; _kctl_up_set steps ""
+    _kctl_up_set upgrade_path "$installer"; _kctl_up_set journal "$journal"
+    _kctl_up_set actor "$actor"; _kctl_up_set ts "$(date +%s)"
+    _kctl_up_set msg "已经是 $from，无需升级（已复核当前状态）"
+    _kctl_upgrade_emit
+    return 0
+  fi
+
+  # ---- 并发保护：两个升级同时跑会把备份/回滚搅在一起 ----
+  local lockf="$ROOT/.upgrade.lock"
+  if command -v flock >/dev/null 2>&1; then
+    exec 8>"$lockf" 2>/dev/null || true
+    if ! flock -n 8 2>/dev/null; then
+      JSON=1
+      _json_fail CONFLICT "另一个升级正在进行（$lockf 被占用），本次不执行" "null" 5
+    fi
+  fi
+
+  local t0; t0="$(date +%s)"
+  local pre=""; pre="$(_kctl_upgrade_verify_json "$conf" "$bin" "$unit")"
+
+  # ================= 1) 备份（fail-closed：备不成就不升级） =================
+  local bname="${from}-to-${target:-latest}"
+  bname="$(printf '%s' "$bname" | tr -c '0-9A-Za-z._-' '-')"
+  local bdir
+  bdir="$ROOT/backup/upgrade/$(date +%Y%m%d-%H%M%S)-${bname}"
+  local berr="" bbin=""
+  local steps="backup"
+  if ! mkdir -p "$bdir/bin" "$bdir/conf" "$bdir/unit" 2>/dev/null; then
+    berr="建不出备份目录 $bdir（磁盘满 / 权限不足？）"
+  fi
+  if [[ -z "$berr" ]]; then
+    if [[ -n "$bin" && -f "$bin" ]]; then
+      bbin="$(basename "$bin")"
+      if cp -f "$bin" "$bdir/bin/$bbin" 2>/dev/null && chmod +x "$bdir/bin/$bbin" 2>/dev/null; then
+        # 备份出来的二进制必须真的能跑 —— 跑不起来的备份不是回滚源
+        _kctl_kernel_version "$bdir/bin/$bbin" >/dev/null 2>&1 \
+          || berr="备份出来的内核二进制无法执行，不能当回滚源"
+      else
+        berr="内核二进制备份失败: $bin"
+      fi
+    elif [[ -n "$bin" ]]; then
+      berr="内核路径存在但不是普通文件: $bin"
+    fi
+  fi
+  if [[ -z "$berr" && -d "$conf" ]]; then
+    cp -a "$conf/." "$bdir/conf/" 2>/dev/null || berr="配置目录备份失败: $conf"
+    if [[ -z "$berr" ]]; then
+      local n_src n_dst
+      n_src="$(find "$conf" -type f 2>/dev/null | wc -l | tr -d ' ')"
+      n_dst="$(find "$bdir/conf" -type f 2>/dev/null | wc -l | tr -d ' ')"
+      [[ "$n_src" == "$n_dst" ]] \
+        || berr="配置目录备份不完整（$n_dst/$n_src 个文件）"
+    fi
+  fi
+  if [[ -z "$berr" && -n "$upath" ]]; then
+    cp -f "$upath" "$bdir/unit/$unit" 2>/dev/null || berr="单元文件备份失败: $upath"
+  fi
+  if [[ -z "$berr" ]]; then
+    python3 - "$bdir/meta.json" "$bin" "$bbin" "$conf" "$upath" "$from" \
+             "$target" "$installer" "$actor" <<'PY' >/dev/null 2>&1 || true
+import json, sys, time
+path, binp, bbin, conf, upath, frm, target, inst, actor = sys.argv[1:10]
+json.dump({"ts": int(time.time()), "kernel": "xray", "bin": binp or None,
+           "backup_bin": bbin or None, "confdir": conf, "unit_file": upath or None,
+           "from": frm, "target": target or None, "installer": inst, "actor": actor},
+          open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+PY
+  fi
+  if [[ -n "$berr" ]]; then
+    _kctl_up_reset
+    _kctl_up_set code BACKUP_FAILED; _kctl_up_set exit 1; _kctl_up_set state failed
+    _kctl_up_set from "$from"; _kctl_up_set to "${target:-latest}"
+    _kctl_up_set cause "backup failed: $berr"
+    _kctl_up_set verify "$pre"; _kctl_up_set pre_verify "$pre"
+    _kctl_up_set backup ""; _kctl_up_set steps "$steps"
+    _kctl_up_set upgrade_path "$installer"; _kctl_up_set journal "$journal"
+    _kctl_up_set actor "$actor"; _kctl_up_set ts "$(date +%s)"
+    _kctl_up_set setup_error "$berr"
+    _kctl_up_set msg "备份失败，已中止升级（一个字节都没改）：$berr。先备份再动是铁律，备份不成不许升级"
+    _kctl_upgrade_emit
+    return 0
+  fi
+
+  # ================= 2) 安装：原样交给仓库既有入口 =================
+  # 非交互：</dev/null（安装器在无 tty 时不该停在等输入）+ 总时限。
+  # 目标目录通过它自己的开关传（XRAY_INSTALL_DIR），适配层不复制它的路径知识。
+  local logdir="$ROOT/log" ilog=""
+  mkdir -p "$logdir" 2>/dev/null || logdir=""
+  if [[ -n "$logdir" ]]; then
+    ilog="$logdir/upgrade-$(date +%Y%m%d-%H%M%S).log"
+  else
+    ilog="$(mktemp -t kctl-upgrade.XXXXXX 2>/dev/null)" || ilog="/tmp/kctl-upgrade.$$.log"
+  fi
+  local itimeout="${KCTL_UPGRADE_TIMEOUT:-900}" irc=0
+  steps="${steps},install"
+  ( cd "$ROOT" && XRAY_INSTALL_DIR="$ROOT" timeout "$itimeout" \
+      bash "$installer" >"$ilog" 2>&1 </dev/null )
+  irc=$?
+  local ilog_tail
+  ilog_tail="$(tail -6 "$ilog" 2>/dev/null | tr '\n' ' ' | cut -c1-400)"
+
+  # 内核可能被换到别的路径（安装器自己决定落点）→ 重新解析
+  local newbin="" newver="unknown"
+  newbin="$(_kctl_kernel_bin 2>/dev/null || true)"
+  [[ -n "$newbin" ]] && newver="$(_kctl_kernel_version "$newbin" 2>/dev/null || printf 'unknown')"
+
+  # ================= 3) 重启 + 4) 验证（真实状态） =================
+  local rst=0 rstep=""
+  _kctl_upgrade_restart "$unit"; rst=$?
+  case "$rst" in
+    0) rstep="restarted" ;;
+    2) rstep="skipped-no-unit" ;;
+    *) rstep="failed" ;;
+  esac
+  [[ "$rstep" == "restarted" ]] && _kctl_upgrade_wait_ports "$conf"
+  steps="${steps},restart($rstep),verify"
+  local post; post="$(_kctl_upgrade_verify_json "$conf" "$newbin" "$unit")"
+  local healthy=0
+  healthy="$(printf '%s' "$post" | python3 -c 'import json,sys
+try:
+    print("1" if json.load(sys.stdin).get("healthy") else "0")
+except Exception:
+    print("0")' 2>/dev/null || echo 0)"
+  local dur=$(( $(date +%s) - t0 ))
+  local changed=1
+  [[ "$newver" == "$from" ]] && changed=0
+
+  # ---- 升级后健康：再核两个"假的成功" ----
+  if [[ "$healthy" == "1" ]]; then
+    # ① --to 指定了版本，就必须真的装到那个版本
+    if [[ -n "$to" && "$newver" != "$to" ]]; then
+      _kctl_upgrade_rollback "$installer" "$journal" "$actor" "$bin" "$conf" \
+        "$unit" "$upath" "$bdir" "$from" "$newver" "$post" "$pre" "$ilog" \
+        "$steps" "$dur" "安装器没有装到指定的 $to（实际装成了 $newver）" 1
+      return 0
+    fi
+    # ② 安装器退出码非 0 却"看起来健康"：不记成功，如实报依赖/下载失败
+    if [[ $irc -ne 0 ]]; then
+      _kctl_up_reset
+      _kctl_up_set code DEPENDENCY_MISSING; _kctl_up_set exit 7
+      _kctl_up_set state failed
+      _kctl_up_set from "$from"; _kctl_up_set to "${target:-$newver}"
+      _kctl_up_set cause "installer exit $irc"
+      _kctl_up_set verify "$post"; _kctl_up_set pre_verify "$pre"
+      _kctl_up_set backup "$bdir"; _kctl_up_set steps "$steps"
+      _kctl_up_set upgrade_path "$installer"; _kctl_up_set install_log "$ilog"
+      _kctl_up_set journal "$journal"; _kctl_up_set actor "$actor"
+      _kctl_up_set ts "$(date +%s)"; _kctl_up_set duration "$dur"
+      _kctl_up_set changed "$changed"
+      _kctl_up_set setup_error "installer exit $irc"
+      _kctl_up_set msg "升级没完成（安装器退出码 $irc）：${ilog_tail:-无输出}。当前内核 $newver 仍在运行且校验通过，本次未回滚（没坏到需要回滚）；安装日志 $ilog"
+      _kctl_upgrade_emit
+      return 0
+    fi
+    _kctl_up_reset
+    _kctl_up_set code OK; _kctl_up_set exit 0; _kctl_up_set state ok
+    _kctl_up_set from "$from"; _kctl_up_set to "$newver"
+    _kctl_up_set cause ""; _kctl_up_set changed "$changed"
+    _kctl_up_set verify "$post"; _kctl_up_set pre_verify "$pre"
+    _kctl_up_set backup "$bdir"; _kctl_up_set steps "$steps"
+    _kctl_up_set upgrade_path "$installer"; _kctl_up_set install_log "$ilog"
+    _kctl_up_set journal "$journal"; _kctl_up_set actor "$actor"
+    _kctl_up_set ts "$(date +%s)"; _kctl_up_set duration "$dur"
+    if [[ "$changed" == "1" ]]; then
+      _kctl_up_set msg "upgraded $from → $newver（verify 三项通过）"
+    else
+      _kctl_up_set msg "安装器判定已是最新（$newver），内核未变；verify 三项通过"
+    fi
+    _kctl_upgrade_prune_backups 5
+    _kctl_upgrade_emit
+    return 0
+  fi
+
+  # ================= 失败：自动回滚 =================
+  local whydesc; whydesc="$(_kctl_upgrade_failed_desc "$post")"
+  _kctl_upgrade_rollback "$installer" "$journal" "$actor" "$bin" "$conf" \
+    "$unit" "$upath" "$bdir" "$from" "$newver" "$post" "$pre" "$ilog" \
+    "$steps" "$dur" "$whydesc" 0
+  return 0
+}
+
+# 回滚 + 回滚后再验证 + 记账。pinned_miss=1 表示"版本没装对"（不是服务坏了）。
+_kctl_upgrade_rollback() { # installer journal actor bin conf unit upath bdir
+                           # from newver post pre ilog steps dur why pinned_miss
+  local installer="$1" journal="$2" actor="$3" bin="$4" conf="$5" unit="$6"
+  local upath="$7" bdir="$8" from="$9" newver="${10}" post="${11}" pre="${12}"
+  local ilog="${13}" steps="${14}" dur="${15}" why="${16}" pinned_miss="${17:-0}"
+  local rrest=0
+  steps="${steps},rollback"
+  _kctl_upgrade_restore "$bdir" "$bin" "$conf" "$unit" "$upath"; rrest=$?
+  local restored="$KCTL_UPGRADE_RESTORED" rerr="$KCTL_UPGRADE_RESTORE_ERR"
+  local rst2=0
+  _kctl_upgrade_restart "$unit" >/dev/null 2>&1; rst2=$?
+  [[ "$rst2" == "0" ]] && _kctl_upgrade_wait_ports "$conf"
+  steps="${steps},restart,verify"
+  local rbin="" rver="unknown" post2=""
+  rbin="$(_kctl_kernel_bin 2>/dev/null || true)"
+  [[ -n "$rbin" ]] && rver="$(_kctl_kernel_version "$rbin" 2>/dev/null || printf 'unknown')"
+  post2="$(_kctl_upgrade_verify_json "$conf" "$rbin" "$unit")"
+  # 还原后的**实际**内核版本要核对：cp 失败/被别的东西盖回去都要能看见
+  local rver_note=""
+  if [[ "$rver" != "unknown" && "$rver" != "$from" ]]; then
+    rver_note="（注意：还原后实际内核版本是 $rver，不是 $from，请核对）"
+  fi
+  local healthy2=0
+  healthy2="$(printf '%s' "$post2" | python3 -c 'import json,sys
+try:
+    print("1" if json.load(sys.stdin).get("healthy") else "0")
+except Exception:
+    print("0")' 2>/dev/null || echo 0)"
+
+  if (( rrest != 0 )); then
+    _kctl_up_reset
+    _kctl_up_set code ROLLBACK_FAILED; _kctl_up_set exit 1; _kctl_up_set state failed
+    _kctl_up_set from "$from"; _kctl_up_set to "$newver"
+    _kctl_up_set cause "upgrade"
+    _kctl_up_set verify "$post"; _kctl_up_set pre_verify "$pre"
+    _kctl_up_set rollback_verify "$post2"
+    _kctl_up_set backup "$bdir"; _kctl_up_set steps "$steps"
+    _kctl_up_set upgrade_path "$installer"; _kctl_up_set install_log "$ilog"
+    _kctl_up_set journal "$journal"; _kctl_up_set actor "$actor"
+    _kctl_up_set ts "$(date +%s)"; _kctl_up_set duration "$dur"
+    _kctl_up_set rollback_ok 0; _kctl_up_set restored "$restored"
+    _kctl_up_set rollback_error "$rerr"
+    _kctl_up_set setup_error "rollback failed: $rerr"
+    _kctl_up_set msg "回滚失败（$rerr）：升级后服务未起来（$why），而备份也没能还原（已还原：${restored:-无}）。**需要人工介入**：备份在 $bdir，安装日志 $ilog，升级日志 $journal"
+    _kctl_upgrade_emit
+    return 0
+  fi
+
+  if [[ "$healthy2" == "1" ]]; then
+    local pnote=""; pnote="$(_kctl_upgrade_preexisting_note "$pre" "$post")"
+    _kctl_up_reset
+    _kctl_up_set code ROLLED_BACK; _kctl_up_set exit 1; _kctl_up_set state rolled_back
+    _kctl_up_set from "$from"; _kctl_up_set to "$newver"
+    _kctl_up_set cause "upgrade"
+    _kctl_up_set verify "$post"; _kctl_up_set pre_verify "$pre"
+    _kctl_up_set rollback_verify "$post2"
+    _kctl_up_set backup "$bdir"; _kctl_up_set steps "$steps"
+    _kctl_up_set upgrade_path "$installer"; _kctl_up_set install_log "$ilog"
+    _kctl_up_set journal "$journal"; _kctl_up_set actor "$actor"
+    _kctl_up_set ts "$(date +%s)"; _kctl_up_set duration "$dur"
+    _kctl_up_set rollback_ok 1; _kctl_up_set restored "$restored"
+    _kctl_up_set rolled_back_to "$from"; _kctl_up_set rolled_back 1
+    if [[ "$pinned_miss" == "1" ]]; then
+      _kctl_up_set msg "已回滚到 $from（本次失败由升级导致：$why）。变更已全部撤销，服务按 $from 重新验证通过$rver_note；备份 $bdir，安装日志 $ilog"
+    else
+      _kctl_up_set msg "升级后服务未起来，已回滚到 $from（本次故障由升级导致：$why）$pnote。回滚后已重新验证通过$rver_note；备份 $bdir，安装日志 $ilog"
+    fi
+    _kctl_upgrade_emit
+    return 0
+  fi
+
+  # 回滚动作本身成功，但服务仍然不健康 → 不许假装
+  local whydesc2; whydesc2="$(_kctl_upgrade_failed_desc "$post2")"
+  local wsuffix=""
+  [[ "$whydesc2" != "$why" ]] && wsuffix="（升级后那次失败是：$why）"
+  _kctl_up_reset
+  _kctl_up_set code ROLLBACK_FAILED; _kctl_up_set exit 1; _kctl_up_set state failed
+  _kctl_up_set from "$from"; _kctl_up_set to "$newver"
+  _kctl_up_set cause "upgrade"
+  _kctl_up_set verify "$post"; _kctl_up_set pre_verify "$pre"
+  _kctl_up_set rollback_verify "$post2"
+  _kctl_up_set backup "$bdir"; _kctl_up_set steps "$steps"
+  _kctl_up_set upgrade_path "$installer"; _kctl_up_set install_log "$ilog"
+  _kctl_up_set journal "$journal"; _kctl_up_set actor "$actor"
+  _kctl_up_set ts "$(date +%s)"; _kctl_up_set duration "$dur"
+  _kctl_up_set rollback_ok 1; _kctl_up_set restored "$restored"
+  _kctl_up_set rolled_back_to "$from"; _kctl_up_set rolled_back 0
+  _kctl_up_set setup_error "still unhealthy after rollback: $whydesc2"
+  _kctl_up_set msg "回滚后仍然不健康：已把 $from 的二进制/配置/单元还原（${restored:-无}）并重启，但 $whydesc2$wsuffix$rver_note。**需要人工介入**：备份 $bdir，安装日志 $ilog，升级日志 $journal。注意回滚只还原备份里有的文件，升级期间新增的配置不会被删除（$conf 下多出来的片段请人工确认）"
+  _kctl_upgrade_emit
+  return 0
+}
+
 cmd_service() {
   local op="${1:-status}" role unit
   role="$(detect_role)"
@@ -1162,6 +2177,8 @@ case "$CMD" in
     sub="${1:-}"; shift || true
     case "$sub" in
       nodes) cmd_server_nodes ;;
+      # 升级：备份 → 走仓库既有安装器 → 真实状态验证 → 失败自动回滚 → 记日志
+      upgrade) cmd_server_upgrade "$@" ;;
       config)
         act="${1:-}"; shift || true
         case "$act" in
