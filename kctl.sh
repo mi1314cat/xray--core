@@ -1273,7 +1273,12 @@ for path in files:
             port = int(port)
         if not isinstance(port, int) or not (0 < port < 65536):
             continue                      # 端口区间 / "env.PORT" 之类：不猜
-        kind = "udp" if str(ib.get("protocol") or "") in ("wireguard", "hysteria2", "tuic") else "tcp"
+        # UDP 类协议必须按 UDP 探 —— 漏一个就会把"其实是 UDP"的 inbound 当 TCP 去连，
+        # 结果永远连不上、判定"端口未监听"、进而把一次成功的升级判成失败并回滚。
+        # RN 实战：本机 hysteria-01 只监听 UDP 25503，旧名单漏了 hysteria(v1) →
+        # 该机器上**任何** xray 升级都会假回滚（rollback_failed）。
+        _proto = str(ib.get("protocol") or "").lower()
+        kind = "udp" if _proto in ("wireguard", "hysteria", "hysteria2", "tuic") else "tcp"
         tag = str(ib.get("tag") or base)
         key = (port, kind, tag)
         if key in seen:
