@@ -273,7 +273,7 @@ print(json.dumps({
     "server.node.schema": ({"supported": True, "since": 2, "json": True,
                             "read_only": True, "protocols": protos,
                             "derived_fields": ["transport", "security", "flow", "enh"],
-                            "show_if": ["preset", "tier"],
+                            "show_if": ["preset", "tier", "security"],
                             "source": "conf/mknode.sh:479(mk_arg_usage)+conf/lib/preset.sh:X_PRESETS"}
                            if b(sok) else
                            {"supported": False,
@@ -283,7 +283,22 @@ print(json.dumps({
     "server.node.create.params": ({"supported": True, "since": 2, "json": True,
                                    "merge": "shorthand_wins", "meta_merged": True,
                                    "unknown_field": "INVALID_ARGUMENT(2)+data.field",
-                                   "receipt": ["used_defaults", "effective"]}
+                                   "receipt": ["used_defaults", "effective"],
+                                   # 回落 (fallbacks)：内核早就有（node_build._fallbacks），
+                                   # 这里只把非交互入口接出来。通道是环境变量，不是 argv。
+                                   "fallback": {
+                                       "fields": ["fallback_dest", "fallback_name",
+                                                  "fallback_alpn", "fallback_path"],
+                                       "wired": ["fallback_dest"],
+                                       "not_wired": ["fallback_name", "fallback_alpn",
+                                                     "fallback_path"],
+                                       "channel": "MK_FALLBACK_PORT（conf/mknode.sh 没有 --fallback* argv）",
+                                       "protocols": ["vless", "trojan"],
+                                       "mutual_exclusions": ["security=tls",
+                                                             "tier=cdn（nginx 档 Xray 不终结 TLS）",
+                                                             "无 ML-KEM decryption"],
+                                       "violation": "INVALID_ARGUMENT(2)+data.field=fallback_dest",
+                                       "receipt": "data.fallback（生效值 dest/xver + applied）"}}
                                   if b(cok) else
                                   {"supported": False,
                                    "reason": "conf/mknode.sh 缺少 argv 前端（旧版本脚本）"}),
@@ -1836,6 +1851,30 @@ done
 EOS
 }
 
+# 取预置的第 N 行 → "transport<TAB>security<TAB>enh"（第 2/3/6 列）。
+#
+# ★ 为什么需要它: 「回落能不能用」取决于**预置派生出来的 security**（TLS-only），
+#   而 security 是只读派生字段、不接受调用方直传 —— 所以 create 必须在调
+#   mknode **之前**把预置行切出来自己判，等到内核报错就已经晚了一步。
+#   切列口径与上面 schema 的 row_cols 一致（split("|")，缺列按空串）。
+_kctl_preset_cols() { # <spec> <预置序号> -> transport\tsecurity\tenh
+  local spec="${1:-}" idx="${2:-1}" _k _v _r _i=0
+  [[ "$idx" =~ ^[0-9]+$ ]] || return 1
+  while IFS=$'\t' read -r _k _v; do
+    [[ "$_k" == "ROW" ]] || continue
+    _i=$((_i + 1))
+    [[ "$_i" == "$idx" ]] || continue
+    _r="${_v#*|}"
+    local tr="${_r%%|*}"; _r="${_r#*|}"
+    local sec="${_r%%|*}"; _r="${_r#*|}"
+    _r="${_r#*|}"; _r="${_r#*|}"
+    local enh="${_r%%|*}"
+    printf '%s\t%s\t%s\n' "$tr" "$sec" "$enh"
+    return 0
+  done <<< "$spec"
+  return 1
+}
+
 cmd_server_node_schema() {
   local proto=""
   while [[ $# -gt 0 ]]; do
@@ -2050,6 +2089,41 @@ fld("key", "私钥文件", "path", default="", group="cert", advanced=True, secr
     help="与 cert 配对的私钥路径。显式给了就必须配对（内核比对公钥；deploy.py 与 "
          "xray run -test 都不查这一对，只有真握手会失败）。委托给内核时留空即可。")
 
+# ---- 回落 (fallbacks) ----------------------------------------------------
+#
+# ★ 内核侧**早就会**（conf/lib/node_build.py 的 _fallbacks()：按
+#   opts["fallback_port"] 生成 settings.fallbacks[]，xver 默认 0）。
+#   缺的只是**非交互入口** —— 以前 kctl 连键都没有，于是 PCC 批量建节点
+#   和面板表单都拿不到这个能力。
+# ★ 互斥三条与生成器**同源**（create 在调 mknode 之前就拦成 INVALID_ARGUMENT）：
+#     ① 只在 TLS 入站上有意义（REALITY 有自己的 realitySettings.target）；
+#     ② 内核只对 VLESS/Trojan 实现（_fallbacks() 里对其它协议直接抛）；
+#     ③ 与 VLESS 会话加密 (decryption, ML-KEM) 内核级互斥。
+#   schema 的 show_if 只能表达第 ①条的一半（security==tls），其余由 create 报错。
+# ★ fallback_name/alpn/path 三格是**占位**：生成器现在只发一条默认回落
+#   （dest/xver），所以它们标 wired=false，填非空值 create 会**拒绝**而不是
+#   静默丢弃（本项目最难查的缺陷就是"回执说有、配置里没有"）。
+if proto in ("vless", "trojan"):
+    _fb_show = {"security": ["tls"]}
+    fld("fallback_dest", "回落目标", "text", default="", group="security",
+        show_if=_fb_show, advanced=True, wired=True,
+        help="非代理流量回落到哪：本地端口(如 8080)/host:port；留空 = 不回落。"
+             "「静态目录」要先有 nginx/caddy 把它跑在某个端口上 —— dest 只认 TCP 目标。"
+             "★ 只对 VLESS/Trojan + TLS 入站有效，且与 ML-KEM 会话加密互斥；"
+             "REALITY 用它的 target(--dest)，两套别混用。")
+    fld("fallback_name", "回落 SNI 名", "text", default="", group="security",
+        show_if=_fb_show, wired=False,
+        help="按 SNI 名/通配回落（可选）。★ 暂未接入生成器：_fallbacks() 只发一条"
+             "默认回落 (dest/xver)，填非空值 create 会拒绝 —— 宁可报错也不假装写进了片段。")
+    fld("fallback_alpn", "回落 ALPN", "enum", default="", group="security",
+        show_if=_fb_show, wired=False, values=["", "h2", "http/1.1"],
+        help="按协商出的 ALPN 回落（可选）。★ 暂未接入生成器（原因同上），"
+             "填非空值会被拒绝。")
+    fld("fallback_path", "回落 HTTP 路径", "path", default="", group="security",
+        show_if=_fb_show, wired=False,
+        help="按首包 HTTP 路径回落（可选，内核只看 ≤55 字节，不支持 h2c）。"
+             "★ 暂未接入生成器（原因同上），填非空值会被拒绝。")
+
 # ---- 凭据（按协议出现） --------------------------------------------------
 if proto in ("vless", "vmess"):
     fld("uuid", "UUID", "secret", group="auth", advanced=True, secret=True,
@@ -2158,6 +2232,13 @@ data = {
             "xray 允许空串（hex 解码成全零 sid，仍校验 REALITY 公钥），"
             "但空 sid 只适用于单用户/单客户端 —— 多用户区分要用非空 8 位十六进制。"
             "创建回执的 data.short_id 会如实回显，为空时 data.notes 里带这条限制。",
+            "★ 回落 (fallbacks) 只有 vless/trojan 有（schema 别的协议里干脆没有这四格）。"
+            "fallback_dest 走的是 mknode 的 MK_FALLBACK_PORT（它的 argv 前端没有 --fallback*），"
+            "生效值写在回执 data.fallback；不满足 TLS-only / VLESS·Trojan-only / 与 ML-KEM 互斥"
+            "任一条 → INVALID_ARGUMENT(2)，data.field=fallback_dest。",
+            "fallback_name / fallback_alpn / fallback_path 当前 wired=false：生成器 "
+            "conf/lib/node_build.py:_fallbacks() 只发一条默认回落 (dest/xver)。"
+            "填非空值 create 直接拒绝（不静默丢弃），要放开得先扩生成器。",
         ],
         # 机器可读的两条口径（UI/PCC 不用再解析中文 notes）
         "share_host_policy": {
@@ -2196,6 +2277,7 @@ PY
 cmd_server_node_create() {
   local proto="" port="" domain="" cert="" key="" tag="" preset="" tier=""
   local dest="" xhttp_mode="" ech="" no_reload=0
+  local fb_dest="" fb_name="" fb_alpn="" fb_path=""
   local params="" params_mode=0
   local _f="" _k="" _v="" _r="" _b="" _a="" _i=0
   local timeout="${KCTL_CREATE_TIMEOUT:-180}"
@@ -2213,6 +2295,9 @@ cmd_server_node_create() {
       --xhttp-mode)       _need_val "$1" "$#" "${2:-}"; xhttp_mode="$2"; shift 2 ;;
       --no-reload)        no_reload=1; shift ;;
       --ech)              _need_val "$1" "$#" "${2:-}"; ech="$2";    shift 2 ;;
+      # 回落的简写：与 schema 的 fallback_dest 同一个字段（params 里也叫这个名）。
+      --fallback-dest|--fallback)
+                          _need_val "$1" "$#" "${2:-}"; fb_dest="$2";  shift 2 ;;
       # 契约 (B): 表单一次提交一整组字段。键名 = schema 的 fields[].name。
       --params)           _need_val "$1" "$#" "${2:-}"; params="$2"; params_mode=1; shift 2 ;;
       --timeout)          _need_val "$1" "$#" "${2:-}"; timeout="$2"; shift 2 ;;
@@ -2237,14 +2322,15 @@ cmd_server_node_create() {
     local pout
     pout="$(python3 - "$proto" "$port" "$domain" "$cert" \
              "$key" "$tag" "$preset" "$tier" "$dest" "$xhttp_mode" "$ech" \
-             "$params" <<'PY'
+             "$fb_dest" "$params" <<'PY'
 import json, sys
 
 # 简写旗标（显式给了才参与覆盖；空串 = 没给）
 sh = {"proto": sys.argv[1], "port": sys.argv[2], "domain": sys.argv[3],
       "cert": sys.argv[4], "key": sys.argv[5], "tag": sys.argv[6],
       "preset": sys.argv[7], "tier": sys.argv[8], "dest": sys.argv[9],
-      "xhttp_mode": sys.argv[10], "ech": sys.argv[11]}
+      "xhttp_mode": sys.argv[10], "ech": sys.argv[11],
+      "fallback_dest": sys.argv[12]}
 sh = {k: v for k, v in sh.items() if v != ""}
 
 # 键 → mknode 旗标。**这张表就是契约的落点**: 键名必须与 schema 的
@@ -2255,6 +2341,13 @@ FLAGS = {"proto": "--proto", "preset": "--preset", "port": "--port",
          "uuid": "--uuid", "password": "--password", "method": "--method",
          "user": "--user", "xhttp_mode": "--xhttp-mode", "ech": "--ech",
          "reality_key": "--reality-key", "reality_pub": "--reality-pub"}
+# ★ 回落 (fallbacks) **没有 argv 旗标**: conf/mknode.sh 的 argv 前端只有
+#   --proto/--preset/--port/--tier/… 这张表里的那些，回落的唯一真源是
+#   环境变量 MK_FALLBACK_PORT（mknode.sh 传进 python opts 的 fallback_port，
+#   再由 conf/lib/node_build.py:_fallbacks() 生成 settings.fallbacks）。
+#   所以这四个键走 FB 行单独送回 bash：dest 变成环境变量，其余三个由
+#   bash 侧拒绝（生成器只发一条默认回落，见 schema 里的 wired=false）。
+FBKEYS = ("fallback_dest", "fallback_name", "fallback_alpn", "fallback_path")
 DERIVED = ("transport", "security", "flow", "enh")
 # 回执里**回显值**的字段（其余只报字段名）。凭据与外层路径一律不回显。
 ECHO = ("proto", "preset", "port", "tier", "tag", "domain", "dest",
@@ -2262,7 +2355,8 @@ ECHO = ("proto", "preset", "port", "tier", "tag", "domain", "dest",
 # 老简写方式在 bash 里已有同名变量, 覆盖后要把新值写回去（EFFV）。
 # key 只写回 bash 变量（配对/存在性校验要用），**不**进 effective 回执。
 EFF = ("proto", "preset", "port", "tier", "tag", "domain", "dest",
-       "cert", "key", "xhttp_mode", "ech", "method", "user")
+       "cert", "key", "xhttp_mode", "ech", "method", "user",
+       "fallback_dest")
 
 
 def die(field, msg):
@@ -2271,7 +2365,7 @@ def die(field, msg):
     raise SystemExit(0)
 
 
-raw = sys.argv[12].strip()      # 数据走 argv: stdin 已被 heredoc 程序占用
+raw = sys.argv[13].strip()      # 数据走 argv: stdin 已被 heredoc 程序占用
 if not raw:
     die("params", "--params 是空的")
 try:
@@ -2285,8 +2379,8 @@ if not isinstance(d, dict):
 for k in d:
     if k in DERIVED:
         die(k, "%s 由预置派生（只读），不接受自定义; 请改 preset（预置层才拦得住非法组合）" % k)
-    if k not in FLAGS:
-        die(k, "未知字段: %s（可用: %s）" % (k, ", ".join(FLAGS)))
+    if k not in FLAGS and k not in FBKEYS:
+        die(k, "未知字段: %s（可用: %s）" % (k, ", ".join(list(FLAGS) + list(FBKEYS))))
 
 # 2) 类型 / 取值
 out = {}
@@ -2327,7 +2421,12 @@ for k, v in sh.items():
 for k in FLAGS:
     if k in merged and merged[k] != "":
         sys.stdout.write("ARG\t%s\t%s\n" % (FLAGS[k], merged[k]))
-sys.stdout.write("SUPPLIED\t%s\n" % ",".join(k for k in FLAGS if k in merged))
+# 回落四键：不进 argv（mknode 的 argv 前端没有 --fallback*），单独一行送回 bash，
+# 由 bash 决定 fallback_dest → MK_FALLBACK_PORT、其余三个 → INVALID_ARGUMENT。
+for k in FBKEYS:
+    if k in merged:
+        sys.stdout.write("FB\t%s\t%s\n" % (k, merged[k]))
+sys.stdout.write("SUPPLIED\t%s\n" % ",".join(k for k in (list(FLAGS) + list(FBKEYS)) if k in merged))
 sys.stdout.write("OVERRIDDEN\t%s\n" % ",".join(over))
 for k in EFF:
     if k in merged:
@@ -2363,7 +2462,17 @@ PY
             cert) cert="$_b" ;; key) key="$_b" ;; tag) tag="$_b" ;;
             preset) preset="$_b" ;; tier) tier="$_b" ;; dest) dest="$_b" ;;
             xhttp_mode) xhttp_mode="$_b" ;; ech) ech="$_b" ;;
+            fallback_dest) fb_dest="$_b" ;;
             method|user) : ;;   # 只透传给内核, 适配层不校验
+          esac ;;
+        FB)
+          # 回落的四个键（schema 名字）→ bash 变量。dest 后面会变成
+          # MK_FALLBACK_PORT；其余三个交给下面的互斥/占位校验。
+          case "$_a" in
+            fallback_dest) fb_dest="$_b" ;;
+            fallback_name) fb_name="$_b" ;;
+            fallback_alpn) fb_alpn="$_b" ;;
+            fallback_path) fb_path="$_b" ;;
           esac ;;
         MASKED) masked="$_a" ;;
         ERR)
@@ -2382,9 +2491,10 @@ PY
     [[ -n "$tier" ]]       && supplied+=",tier"
     [[ -n "$xhttp_mode" ]] && supplied+=",xhttp_mode"
     [[ -n "$ech" ]]        && supplied+=",ech"
+    [[ -n "$fb_dest" ]]    && supplied+=",fallback_dest"
     masked='{}'
     # 老形态的 effective 只可能是这些非密字段（凭据一律内核自动）
-    for _f in proto preset port tier tag domain dest cert xhttp_mode ech; do
+    for _f in proto preset port tier tag domain dest cert xhttp_mode ech fallback_dest; do
       [[ -n "${!_f:-}" ]] && efftsv+="$_f"$'\t'"${!_f}"$'\n'
     done
   fi
@@ -2437,6 +2547,99 @@ PY
     JSON=1; _json_fail INVALID_ARGUMENT "私钥不存在: $key" '{"field":"key"}' 2
   fi
 
+  # ------------------------------------------------------------ 回落 (fallbacks)
+  #
+  # 内核里这个能力**早就有**（conf/lib/node_build.py:_fallbacks()：按
+  # opts["fallback_port"] 生成 settings.fallbacks[{dest,xver}]），这里只把
+  # 非交互入口接出来。两件事：
+  #   ① 通道: mknode 的 argv 前端**没有** --fallback* 旗标，唯一真源是环境变量
+  #      MK_FALLBACK_PORT（conf/mknode.sh 传进 python opts 的 fallback_port）。
+  #      所以 fallback_dest 走环境变量，不拼进 argv —— 拼了就是"未知参数"。
+  #   ② 互斥: mknode 的非交互回落分支只在 tls + 非 nginx + vless/trojan +
+  #      没有 ML-KEM 时才认 MK_FALLBACK_PORT。**不满足时它静默跳过**，于是
+  #      "回执说有回落、片段里没有" —— 所以三条互斥必须在**调 mknode 之前**
+  #      就拦成 INVALID_ARGUMENT(2)，并且 data.field 指到 fallback_dest。
+  local _fb_spec="" _fb_cols="" _fb_tr="" _fb_sec="" _fb_enh=""
+  local _fb_tier="${tier:-cdn}"
+  if [[ -n "$fb_dest$fb_name$fb_alpn$fb_path" ]]; then
+    _fb_spec="$(_kctl_preset_spec "$ROOT/conf/lib/preset.sh" "$proto" 2>/dev/null)" || _fb_spec=""
+    _fb_cols="$(_kctl_preset_cols "$_fb_spec" "${preset:-1}" 2>/dev/null)" || _fb_cols=""
+    IFS=$'\t' read -r _fb_tr _fb_sec _fb_enh <<< "$_fb_cols"
+    if [[ -z "$_fb_sec" ]]; then
+      # 不知道这条预置是什么安全层, 就不猜 —— 猜错的后果是"回执与配置不一致"
+      JSON=1; _json_fail UNSUPPORTED \
+        "给了回落目标，但读不出预置表（$ROOT/conf/lib/preset.sh）—— 无法确认预置 ${preset:-1} 是不是 TLS 入站，不替你猜" \
+        '{"field":"fallback_dest","reason":"preset_source_unreadable"}' 3
+    fi
+    # ① 内核只对 VLESS/Trojan 实现了 fallbacks（_fallbacks() 对其它协议直接抛）
+    if [[ "$proto" != "vless" && "$proto" != "trojan" ]]; then
+      JSON=1; _json_fail INVALID_ARGUMENT \
+        "回落 (fallbacks) 只有 VLESS / Trojan 有 —— 内核只对这两种协议实现了它，$proto 上写了也不会生效" \
+        '{"field":"fallback_dest","reason":"protocol_not_supported","protocol":"'"$proto"'"}' 2
+    fi
+    # ② TLS-only：REALITY 有自己的 realitySettings.target，无加密入站判不出协议
+    if [[ "$_fb_sec" != "tls" ]]; then
+      JSON=1; _json_fail INVALID_ARGUMENT \
+        "回落只在 **TLS 入站**上有意义，而预置 ${preset:-1} 的安全层是 $_fb_sec。\
+REALITY 有它自己的回落（realitySettings.target，用 --dest 给伪装域名）；\
+无加密入站连「是不是本协议」都判不了。两套不要混用 —— 要回落请选 TLS 预置（如 vless 预置 4/5/8）。" \
+        '{"field":"fallback_dest","reason":"security_not_tls","security":"'"$_fb_sec"'","preset":"'"${preset:-1}"'"}' 2
+    fi
+    # ③ nginx 档: TLS 由 nginx 终结，Xray 入站退化成明文（deploy.py 的
+    #    eff_security=none）—— mknode 在这种档位下根本不会设 MK_FALLBACK_PORT。
+    if [[ "$_fb_tier" == "nginx" ]]; then
+      JSON=1; _json_fail INVALID_ARGUMENT \
+        "回落要求 **Xray 自己终结 TLS**，而 --tier nginx 是 nginx 终结 TLS（Xray 入站退化成明文，\
+deploy.py 算出来的 eff_security=none），mknode 在 nginx 档位下不会设 MK_FALLBACK_PORT —— \
+回落会被静默丢掉。要回落请用 --tier cdn。" \
+        '{"field":"fallback_dest","reason":"tier_nginx","tier":"nginx"}' 2
+    fi
+    # ④ 与 VLESS 会话加密 (decryption, ML-KEM) 内核级硬互斥。
+    #    内核原文 (infra/conf/vless.go): VLESS settings: "fallbacks" can not be
+    #    used together with "decryption"。生成器遇到这组合是"警告 + 不写
+    #    fallbacks"，适配层不复制那种半成功：直接拒，并说清为什么。
+    case ",$_fb_enh," in
+      *",mlkem,"*)
+        JSON=1; _json_fail INVALID_ARGUMENT \
+          "预置 ${preset:-1} 带 ML-KEM 会话加密（decryption），它与回落 (fallbacks) 在内核里是**硬互斥**：\
+VLESS settings: \"fallbacks\" can not be used together with \"decryption\"。\
+两者只能取一个 —— 要回落请换不带 ML-KEM 的 TLS 预置（vless 预置 4/8），要后量子就关回落。" \
+          '{"field":"fallback_dest","reason":"decryption_conflict","enh":"'"$_fb_enh"'","preset":"'"${preset:-1}"'"}' 2 ;;
+    esac
+    # ⑤ 三个占位键：生成器只发一条默认回落（dest/xver），没有 name/alpn/path
+    #    分流。宁可报错，也不让它们静默消失（见 schema 里的 wired=false）。
+    local _fb_k _fb_v
+    for _fb_k in fallback_name fallback_alpn fallback_path; do
+      case "$_fb_k" in
+        fallback_name) _fb_v="$fb_name" ;;
+        fallback_alpn) _fb_v="$fb_alpn" ;;
+        fallback_path) _fb_v="$fb_path" ;;
+      esac
+      if [[ -n "$_fb_v" ]]; then
+        JSON=1; _json_fail INVALID_ARGUMENT \
+          "$_fb_k=$_fb_v 暂未接入生成器：conf/lib/node_build.py 的 _fallbacks() 只生成一条默认回落（dest/xver），\
+没有按 name/alpn/path 的多路分流。这个适配层**不做假成功** —— 填了它不会出现在片段里，所以直接拒绝。\
+需要按 SNI/ALPN/path 分流的话得先扩生成器，另立项。" \
+          '{"field":"'"$_fb_k"'","reason":"generator_not_wired","wired":false,"effective_key":"fallback_dest"}' 2
+      fi
+    done
+    # ⑥ 目标形态：纯端口（= 127.0.0.1:<端口>）或 host:port。生成器的 _fallbacks()
+    #    对"既不是端口、又不含冒号"的字符串是 ValueError，unix socket 还没接。
+    local _fb_ok=0 _fb_p=""
+    if [[ "$fb_dest" =~ ^[0-9]+$ ]]; then
+      (( 10#$fb_dest >= 1 && 10#$fb_dest <= 65535 )) && _fb_ok=1
+    elif [[ "$fb_dest" =~ ^[A-Za-z0-9._-]+:[0-9]{1,5}$ ]]; then
+      _fb_p="${fb_dest##*:}"
+      (( 10#${_fb_p} >= 1 && 10#${_fb_p} <= 65535 )) && _fb_ok=1
+    fi
+    if (( ! _fb_ok )); then
+      JSON=1; _json_fail INVALID_ARGUMENT \
+        "回落目标 $fb_dest 不合法：只收**本地端口**(如 8080，等价 127.0.0.1:8080) 或 **host:port**。\
+unix socket / 目录路径生成器还没接；「静态目录」要先有 nginx/caddy 把它跑在某个端口上 —— dest 只认 TCP 目标。" \
+        '{"field":"fallback_dest","reason":"bad_dest","value":"'"$fb_dest"'"}' 2
+    fi
+  fi
+
   local mk="$ROOT/conf/mknode.sh"
   [[ -f "$mk" ]] || { JSON=1; _json_fail UNSUPPORTED "缺少 conf/mknode.sh（服务端组件未安装？）" "null" 3; }
   # 协议白名单**从预置表现取**: 复制一份到适配层, 上游加协议时这里一定忘改。
@@ -2472,7 +2675,13 @@ PY
   local out rc
   # stdin 一律 </dev/null: 交互 read 在管道下会 EOF, 让"其实还在等输入"变成
   # 一个立刻返回的空间 (mknode 侧已经全部走守卫, 这里是第二道保险)。
-  out="$(cd "$ROOT" && timeout "$timeout" bash "$mk" "${argv[@]}" 2>"$logf" </dev/null)"; rc=$?
+  #
+  # ★ 回落走**环境变量**而不是 argv: conf/mknode.sh 的 argv 前端没有
+  #   --fallback* 选项（拼进去只会撞上它的 `未知参数` 分支），它认的唯一
+  #   真源就是 MK_FALLBACK_PORT。显式清空是为了"这次没要回落"时也不吃
+  #   调用方环境里的残值。
+  out="$(cd "$ROOT" && MK_FALLBACK_PORT="${fb_dest:-}" \
+         timeout "$timeout" bash "$mk" "${argv[@]}" 2>"$logf" </dev/null)"; rc=$?
 
   local tail3=""
   tail3="$(grep -v '^[[:space:]]*$' "$logf" 2>/dev/null | tail -3 | tr '\n' ' ' | cut -c1-400)"
@@ -2519,8 +2728,9 @@ print("%s\t%s" % (d.get("code") or "", (d.get("message") or "").replace("\n", " 
   fi
 
   # 成功也必须复核产物: "退出码 0 但文件不在"是本项目踩过的坑。
+  # 回落同样复核（KCTL_FB_DEST 非空 → 片段里必须有 "fallbacks"）。
   local data
-  data="$(printf '%s' "$out" | python3 -c '
+  data="$(printf '%s' "$out" | KCTL_FB_DEST="${fb_dest:-}" python3 -c '
 import json, os, sys
 raw = sys.stdin.read().strip()
 try:
@@ -2545,6 +2755,23 @@ for _k in ("public_host", "public_host_source", "short_id", "notes"):
     _v = dd.get(_k)
     if _v is not None:
         _passthru[_k] = _v
+# ---- 回落复验: 要了回落就必须在片段里真的看到 "fallbacks" ----
+# ★ mknode 的回落守卫有一条"目标端口上没人听就别回落"的二次确认
+#   （它宁可丢弃也不让探测者拿到 502）。非交互下那个 read 直接 EOF,
+#   于是回落被**静默丢弃**、退出码仍然是 0 —— 这正是本项目最恨的
+#   "回执说有、配置里没有"。所以这里读片段复核，不一致就报错。
+_fbwant = os.environ.get("KCTL_FB_DEST", "").strip()
+if _fbwant:
+    try:
+        with open(cfg, encoding="utf-8") as _f:
+            _txt = _f.read()
+    except OSError:
+        print("ERR\tconfig 读不了: %s" % cfg); sys.exit(0)
+    if "\"fallbacks\"" not in _txt:
+        print("ERRFB\t回落目标 %s 没有落进片段（%s 里没有 \"fallbacks\"）: "
+              "mknode 的回落守卫在\"该端口上没有服务在听\"时会自动改成不回退，"
+              "而它退出码仍然是 0。本适配层不把它报成成功。" % (_fbwant, os.path.basename(cfg)))
+        sys.exit(0)
 print("OK\t" + json.dumps(dict({"kernel": "xray", "node": node,
                                "protocol": dd.get("protocol") or "",
                                "port": int(port),
@@ -2690,6 +2917,13 @@ print("OK\t" + json.dumps(dict({"kernel": "xray", "node": node,
       if [[ "$_etr" == "xhttp" ]]; then
         case "$_sup" in *",xhttp_mode,"*) ;; *) _ud+=(xhttp_mode) ;; esac
       fi
+      # 回落: 只有"这条预置本来就能回落"时, "不回落"才算我替你决定的 ——
+      # reality / none / nginx 档上它根本不是选项, 报出来就是噪音。
+      if [[ -z "$fb_dest" && "$_esec" == "tls" && "$_etr" != "" \
+            && "${tier:-cdn}" == "cdn" \
+            && ( "$proto" == "vless" || "$proto" == "trojan" ) ]]; then
+        case "$_sup" in *",fallback_dest,"*) ;; *) _ud+=(fallback_dest) ;; esac
+      fi
       case "$proto" in
         vless|vmess)       case "$_sup" in *",uuid,"*) ;; *) _ud+=(uuid) ;; esac ;;
         trojan|hysteria2)  case "$_sup" in *",password,"*) ;; *) _ud+=(password) ;; esac ;;
@@ -2705,12 +2939,13 @@ print("OK\t" + json.dumps(dict({"kernel": "xray", "node": node,
       emit "$(python3 - \
         "$_service" "$_udcsv" "$_etr" "$_esec" "$_eflow" "$_eenh" \
         "${preset:-}" "${tier:-}" "$masked" "$overridden" "$efftsv" \
-        "${data#OK$'\t'}" <<'PY'
+        "${data#OK$'\t'}" "${fb_dest:-}" <<'PY'
 import json, sys
 
 (service, udcsv, etr, esec, eflow, eenh, preset, tier, masked,
  overridden, efftsv) = sys.argv[1:12]
 d = json.loads(sys.argv[12])     # 数据走 argv: stdin 已被 heredoc 程序占用
+fb_dest = (sys.argv[13] if len(sys.argv) > 13 else "").strip()
 d["service"] = service
 d["used_defaults"] = [x for x in udcsv.split(",") if x]
 # effective = 这次**实际生效**的字段: proto/port/tag 用内核回来的真实值
@@ -2740,6 +2975,24 @@ elif esec == "tls" and not eff.get("cert"):
     eff["cert"] = "<auto>"
 d["effective"] = eff
 
+# ---- 回落 (fallbacks): 回执里给**生效值**, 不给"想要值" ----
+#
+# 通道只有一条: fallback_dest → MK_FALLBACK_PORT → node_build._fallbacks()
+# → settings.fallbacks[{dest, xver}]。所以 name/alpn/path 在这里恒为空
+# （它们根本没有被写进片段; 填非空值 create 早就拒了, 走不到这一步）。
+# xver=0 是生成器的默认（不发 PROXY protocol）—— 这是**真实生效值**,
+# 不是占位: mknode 从没把 xver 传给生成器。
+if fb_dest:
+    d["fallback"] = {"dest": fb_dest, "name": "", "alpn": "", "path": "",
+                     "xver": 0, "applied": True,
+                     "channel": "MK_FALLBACK_PORT → node_build._fallbacks()"}
+    eff["fallback_dest"] = fb_dest
+elif esec == "tls" and (tier or "cdn") == "cdn" and \
+        d.get("protocol") in ("vless", "trojan"):
+    # 能回落但这次没要 —— 也如实写出来, PCC 才知道"这格是空的, 不是没接上"
+    d["fallback"] = {"dest": "", "name": "", "alpn": "", "path": "",
+                     "xver": 0, "applied": False}
+
 # ---- REALITY shortId: 如实回执, 并在为空时把限制写在回执里 ----
 # 空 shortId 在 xray 里是**合法**的 (infra/conf/transport_security.go:135-146
 # 只拦 len>16 与非十六进制; 空串 hex 解码成全零 sid, 仍校验 REALITY 公钥),
@@ -2766,6 +3019,15 @@ d["meta"] = meta
 print(json.dumps(d, ensure_ascii=False))
 PY
 )" "created" ;;
+    ERRFB$'\t'*)
+      # 回落被要了、片段里却没有 —— 这是**参数层面的失败**（目标不可用），
+      # 不是内部错误，所以 exit 2 且 field 指到 fallback_dest。
+      local fbwhy="${data#ERRFB$'\t'}"
+      JSON=1
+      _json_fail INVALID_ARGUMENT \
+        "$fbwhy 先让网站在 ${fb_dest} 上跑起来再建节点（探测者拿到 502 比不回落更显眼），或这次不填 fallback_dest。" \
+        "$(python3 -c 'import json,sys
+print(json.dumps({"field":"fallback_dest","reason":"not_in_fragment","requested":sys.argv[1]},ensure_ascii=False))' "${fb_dest:-}")" 2 ;;
     *)
       local why="$data"
       [[ "$why" == ERR$'\t'* ]] && why="${why#ERR$'\t'}"
