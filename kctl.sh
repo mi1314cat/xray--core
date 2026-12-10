@@ -189,53 +189,98 @@ PY
 
 cmd_capabilities() {
   local role; role="$(detect_role)"
-  local has_client="false" has_server="false"
-  # 同理：必须有真实的客户端前缀目录（含 nodes/）才算具备客户端能力
-  if [[ -n "$XBD_BIN" && -n "$CLIENT_PREFIX" && -d "$CLIENT_PREFIX/nodes" ]]; then
-    has_client="true"
+  # ★ 2026-12-10 修：这里以前把 5 个 client.* 全绑在一个 has_client 上，
+  #   而它们的**真前提各不相同**（见下表）。一条标志代表一组命令 = 又一种
+  #   "能力表撒谎"：装了 nodes/ 没有 xbd → client.remove 明明能用却报 false；
+  #   有 xbd 没有 nodes/ → client.apply 明明能用却报 false。
+  #   现在每个字段只按**它自己实现里那道 guard** 取值。
+  #
+  #   client.list / client.remove  → cmd_client_* 只要求 CLIENT_PREFIX（含 nodes/）
+  #   client.import / client.apply → cmd_client_* 只要求 XBD_BIN
+  #   client.check                 → 要求 XBD_BIN + $ROOT/Client/lib/genconfig.py 两个前提
+  local client_prefix_ok="false" client_xbd_ok="false" client_check_ok="false"
+  [[ -n "$CLIENT_PREFIX" && -d "$CLIENT_PREFIX/nodes" ]] && client_prefix_ok="true"
+  [[ -n "$XBD_BIN" ]] && client_xbd_ok="true"
+  # check 走 cmd_client_action check：先要求 xbd，再用 genconfig.py 生成校验。
+  if [[ -n "$XBD_BIN" && -f "$ROOT/Client/lib/genconfig.py" ]]; then
+    client_check_ok="true"
   fi
+
+  # 服务端节点列表：真前提只有「conf/ 目录在」—— cmd_server_nodes 首选
+  # conf/lib/nodes.py，缺失时退回只读解析 conf/*.json，**不依赖任何脚本文件**。
+  # 这里以前错拿了 remove_ok（传参/解包错位）→ 补 conf/node.sh 之前 RN 报
+  # server.nodes=false，而 `kctl server nodes` 明明是好的。
+  local has_server="false"
   [[ -d "$ROOT/conf" ]] && has_server="true"
-  # remove 的真实前提是 conf/node.sh（删除动作全在它里面）。没有它就报 supported:false，
-  # 不能靠"conf 目录存在"推断 —— RN 实测：能力表说 remove 支持，调用却回
-  # "缺少 conf/node.sh"，这就是**能力表撒谎**，比不支持更糟。
+
+  # remove 的真实前提 = conf/node.sh **且**它能跑起来：
+  # node.sh 入口就 `source lib/print.sh`（缺了直接 exit 1），删节点靠
+  # lib/nodes.py 定位片段。只看 node.sh 存在会报"支持"，调用却 INTERNAL ——
+  # 同样是撒谎。三个都齐才算真支持。
   local remove_ok="false"
-  [[ -f "$ROOT/conf/node.sh" ]] && remove_ok="true"
-  # create 的支持由「conf/mknode.sh 有 argv 前端」决定, 不靠猜:
-  # 老版本脚本 (没有 --help) 会 grep 不到, 于是这里如实报 supported:false。
-  local create_ok="false" create_protos=""
+  if [[ -f "$ROOT/conf/node.sh" && -r "$ROOT/conf/lib/print.sh" \
+        && -r "$ROOT/conf/lib/nodes.py" ]]; then
+    remove_ok="true"
+  fi
+
+  # create 的支持不能只靠 grep 两个旗标字符串（那只是"前端像新的"，不证明
+  # 真能建）：mknode 的 mk_run 里 preset.sh / ports.sh 是 `|| return 1` 的硬依赖，
+  # 少了就会先去 curl 取（离线必失败）。所以判据 = 前端标记 + 两个硬依赖在本地。
+  local create_ok="false" create_protos="" mknode_argv_ok="false" preset_ok="false"
+  [[ -r "$ROOT/conf/lib/preset.sh" ]] && preset_ok="true"
   if [[ -f "$ROOT/conf/mknode.sh" ]] && \
      grep -q -- '--proto' "$ROOT/conf/mknode.sh" 2>/dev/null && \
      grep -q -- '--json'  "$ROOT/conf/mknode.sh" 2>/dev/null; then
-    create_ok="true"
+    mknode_argv_ok="true"
     # 协议清单从预置表现取 (单一真相来源, 适配层不留第二份)
-    if [[ -r "$ROOT/conf/lib/preset.sh" ]]; then
+    if [[ "$preset_ok" == "true" ]]; then
       create_protos="$(bash -c 'source "$1" 2>/dev/null; x_preset_protocols' _ \
                        "$ROOT/conf/lib/preset.sh" 2>/dev/null | paste -sd, -)"
     fi
+    if [[ "$preset_ok" == "true" && -r "$ROOT/conf/lib/ports.sh" \
+          && -n "$create_protos" ]]; then
+      create_ok="true"
+    fi
   fi
   # schema 的真实前提 = ① conf/mknode.sh（旗标真源）② conf/lib/preset.sh
-  # （枚举/预置的唯一真源）。缺一就报 supported:false —— 导不出一张和内核一致的
-  # 字段表时，让 PCC 隐藏"自定义建站"入口，而不是给它一张假表单。
+  # （枚举/预置的唯一真源）③ 预置表**真的能解析出协议**（cmd_server_node_schema
+  # 里 _kctl_preset_spec 读空就 UNSUPPORTED；只看文件在会报"支持"却导不出表）。
+  # 缺一就报 supported:false —— 导不出一张和内核一致的字段表时，让 PCC 隐藏
+  # "自定义建站"入口，而不是给它一张假表单。
   local schema_ok="false"
-  if [[ -f "$ROOT/conf/mknode.sh" && -r "$ROOT/conf/lib/preset.sh" ]]; then
+  if [[ "$mknode_argv_ok" == "true" && "$preset_ok" == "true" \
+        && -n "$create_protos" ]]; then
     schema_ok="true"
   fi
   # ---- 两个只读子命令, supported 按**本机实况**报, 不预设 true (能力表不撒谎):
-  #   validate 需要 ① conf/ 存在 ② 本机有 xray 二进制 (没有内核就没法 run -test);
+  #   validate 需要 ① conf/ 存在 ② 本机有 xray 二进制 (没有内核就没法 run -test)
+  #            ③ 能加载到 conf/lib/deploy.py（cmd 里就是这么定位的；没有它
+  #            连"逐片段归属"都跑不了，报了 supported 也只会在调用时 INTERNAL）;
   #   export   只需要 conf/ 存在 (纯读片段, 不需要内核)。
-  local validate_ok="false" export_ok="false" xray_bin="" vreason="" c
+  local validate_ok="false" export_ok="false" xray_bin="" vreason="" c deploy_py=""
   if [[ -d "$ROOT/conf" ]]; then
     export_ok="true"
-    for c in "${XRAY_BIN:-}" "${XRAY_BASE:-}/xrayls" "${XRAY_BASE:-}/bin/xray" \
-             "$ROOT/bin/xray" /usr/local/bin/xray /usr/bin/xray; do
+    for c in "$ROOT/conf/lib/deploy.py" "$_script_dir/conf/lib/deploy.py"; do
+      [[ -f "$c" ]] && { deploy_py="$c"; break; }
+    done
+    # 候选表必须与 conf/lib/deploy.py:_xray_bin() **逐字一致**，否则能力表会
+    # 报 supported 而 cmd 里 deploy 找不到同一个二进制（$ROOT/bin/xray 就不在
+    # deploy 的候选里 —— 那是适配层自己臆想的路径）。
+    local xbase="${XRAY_BASE:-/root/catmi/xray}"
+    for c in "${XRAY_BIN:-}" "$xbase/xrayls" "$xbase/bin/xray" \
+             /usr/local/bin/xray /usr/bin/xray; do
       [[ -n "$c" && -x "$c" ]] && { validate_ok="true"; xray_bin="$c"; break; }
     done
     if [[ "$validate_ok" != "true" ]]; then
       c="$(command -v xray 2>/dev/null || true)"
       [[ -n "$c" && -x "$c" ]] && { validate_ok="true"; xray_bin="$c"; }
     fi
-    [[ "$validate_ok" == "true" ]] || \
+    if [[ "$validate_ok" == "true" && -z "$deploy_py" ]]; then
+      validate_ok="false"
+      vreason="找不到 conf/lib/deploy.py（逐片段归属的实际入口）"
+    elif [[ "$validate_ok" != "true" ]]; then
       vreason="本机找不到 xray 内核二进制（无法执行 xray run -test）"
+    fi
   else
     vreason="服务端 conf/ 目录不存在（未安装）"
   fi
@@ -252,14 +297,19 @@ cmd_capabilities() {
   else
     ureason="服务端 conf/ 目录不存在（未安装）"
   fi
-  emit "$(python3 - "$role" "$has_client" "$remove_ok" "$SCHEMA" "$CLIENT_PREFIX" \
+  # service.control 的真实前提是「角色判得出来」：cmd_service 在 role=unknown 时
+  # 直接 UNSUPPORTED(3)，硬写 supported:true 就是撒谎（面板-only 的根会踩到）。
+  local service_ok="false"
+  [[ "$role" == "client" || "$role" == "server" ]] && service_ok="true"
+  emit "$(python3 - "$role" "$has_server" "$remove_ok" "$SCHEMA" "$CLIENT_PREFIX" \
                           "$create_ok" "$create_protos" "$validate_ok" \
                           "$export_ok" "$xray_bin" "$vreason" \
                           "$upgrade_ok" "$upgrade_entry" "$ureason" \
-                          "$schema_ok" <<'PY'
+                          "$schema_ok" "$client_prefix_ok" "$client_xbd_ok" \
+                          "$client_check_ok" "$service_ok" <<'PY'
 import json, sys
-role, hc, hs, schema, cprefix, cok, cprotos, vok, eok, kbin, vreason, \
-    uok, uentry, ureason, sok = sys.argv[1:16]
+role, hs, rok, schema, cprefix, cok, cprotos, vok, eok, kbin, vreason, \
+    uok, uentry, ureason, sok, cprefix_ok, cxbd_ok, ccheck_ok, svc_ok = sys.argv[1:20]
 b = lambda s: s == "true"
 protos = [p for p in (cprotos or "").split(",") if p]
 print(json.dumps({
@@ -268,17 +318,20 @@ print(json.dumps({
     "version":       {"supported": True, "since": 1},
     "status":        {"supported": True, "since": 1},
     "capabilities":  {"supported": True, "since": 1},
-    "client.list":   {"supported": b(hc), "since": 1 if b(hc) else None},
+    # 五个 client.* 各按**自己命令里那道 guard** 报，不再共用一个 has_client。
+    "client.list":   {"supported": b(cprefix_ok), "since": 1 if b(cprefix_ok) else None},
     # isolated：导入时把组名传给 xbd，它会在 runtime/subs.json 登记该来源
     # 并把本次新增的节点文件记进 nodes[]；删除按 nodes[] 精确移除。
     # 已在真实客户端目录副本上验证：两来源各自登记、删除其一节点数 12→11、另一来源完好。
-    "client.import": {"supported": b(hc), "since": 1 if b(hc) else None,
-                      "isolated": True if b(hc) else False,
-                      "isolation": "per-subscription-nodes-list" if b(hc) else None,
-                      "modes": ["url"] if b(hc) else []},
-    "client.remove": {"supported": b(hc), "since": 1 if b(hc) else None},
-    "client.apply":  {"supported": b(hc), "since": 1 if b(hc) else None},
-    "client.check":  {"supported": b(hc), "since": 1 if b(hc) else None},
+    "client.import": {"supported": b(cxbd_ok), "since": 1 if b(cxbd_ok) else None,
+                      "isolated": True if b(cxbd_ok) else False,
+                      "isolation": "per-subscription-nodes-list" if b(cxbd_ok) else None,
+                      "modes": ["url"] if b(cxbd_ok) else []},
+    "client.remove": {"supported": b(cprefix_ok), "since": 1 if b(cprefix_ok) else None},
+    "client.apply":  {"supported": b(cxbd_ok), "since": 1 if b(cxbd_ok) else None},
+    "client.check":  {"supported": b(ccheck_ok), "since": 1 if b(ccheck_ok) else None},
+    # server.nodes 只取决于「节点清单能力」本身：conf/ 在就能列（nodes.py 缺了
+    # 还有只读 fallback）。**不再**错拿 remove_ok —— 那是两件不相干的事。
     "server.nodes":  {"supported": b(hs), "since": 1 if b(hs) else None},
     # upgrade：备份(二进制+conf/+单元) → 调 bin/xray_install.sh → 真实状态验证
     # (is-active / 端口三态 / xray run -test) → 失败自动回滚 → upgrade-history.jsonl。
@@ -298,7 +351,7 @@ print(json.dumps({
                             "kernel_check": "xray run -test"}
                            if b(cok) else
                            {"supported": False,
-                            "reason": "conf/mknode.sh 缺少 argv 前端（旧版本脚本）"}),
+                            "reason": "缺少 conf/mknode.sh 或其 argv 前端 / conf/lib/{preset.sh,ports.sh}"}),
     # schema：把 mknode 的 argv 前端 + 预置表**结构化导出**成字段表（只读、
     # 无副作用、非 root 可跑）。preset 的 values 由 x_preset_count/x_preset_field
     # 现算，所以上游改预置表不需要改适配层。
@@ -309,7 +362,7 @@ print(json.dumps({
                             "source": "conf/mknode.sh:479(mk_arg_usage)+conf/lib/preset.sh:X_PRESETS"}
                            if b(sok) else
                            {"supported": False,
-                            "reason": "缺少 conf/mknode.sh 或 conf/lib/preset.sh（schema 的两个真源）"}),
+                            "reason": "缺少 conf/mknode.sh / conf/lib/preset.sh，或预置表解析不出协议（schema 的真源）"}),
     # create --params：键名 = schema 的 fields[].name；未知键/只读键 →
     # INVALID_ARGUMENT(2)+data.field；简写覆盖同名键；回执带 used_defaults/effective。
     "server.node.create.params": ({"supported": True, "since": 2, "json": True,
@@ -338,9 +391,10 @@ print(json.dumps({
                                        "receipt": "data.fallback（生效值 dest/xver + applied）"}}
                                   if b(cok) else
                                   {"supported": False,
-                                   "reason": "conf/mknode.sh 缺少 argv 前端（旧版本脚本）"}),
-    "server.node.remove": {"supported": b(hs), "since": 1 if b(hs) else None,
-                           "reason": None if b(hs) else "缺少 conf/node.sh（删除入口）"},
+                                   "reason": "缺少 conf/mknode.sh 或其 argv 前端 / conf/lib/{preset.sh,ports.sh}"}),
+    "server.node.remove": {"supported": b(rok), "since": 1 if b(rok) else None,
+                           "reason": None if b(rok) else
+                                     "缺少 conf/node.sh 或其运行依赖 conf/lib/{print.sh,nodes.py}（删除入口）"},
     # validate：整目录 `xray run -test -confdir <conf>` 为准（能抓跨片段冲突），
     # 失败时用 conf/lib/deploy.py 的 kernel_check 逐片段归属；只读，不动服务。
     "server.config.validate": ({"supported": True, "since": 1, "json": True,
@@ -368,7 +422,10 @@ print(json.dumps({
                                  if b(eok) else
                                  {"supported": False,
                                   "reason": "服务端 conf/ 目录不存在（未安装）"}),
-    "service.control":    {"supported": True, "since": 1},
+    "service.control": ({"supported": True, "since": 1, "unit_role": role}
+                        if b(svc_ok) else
+                        {"supported": False,
+                         "reason": "无法判定角色（既没有 conf/ 也没有 Client/nodes/）"}),
   },
   "prefix": {"server": "X_SERVER_NAME", "client": "由 xbd subs.json 的 prefix 提供"},
 }, ensure_ascii=False))

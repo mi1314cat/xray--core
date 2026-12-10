@@ -400,12 +400,49 @@ panel_warn_stray() {
         f="$r/xray-panel.sh"
         [[ -s "$f" ]] || continue
         [[ "$f" == "$PANEL_MANAGED" ]] && continue
+        # 安装根那份是本安装器自己落的兼容副本 (见 panel_land_root), 不是野副本
+        [[ "$f" == "$PANEL_ROOT_COPY" ]] && continue
         # 从仓库检出跑的目录不算"历史副本" —— 那是你自己在跑的那份代码
         [[ "$(cd "$(dirname "$f")" 2>/dev/null && pwd)" == "$_SELF_DIR" ]] && continue
         # 与托管副本同内容的不算
         cmp -s "$f" "$PANEL_MANAGED" 2>/dev/null && continue
         warn "发现一份旧的手工副本: $f (不会再用它; 可自行删除)"
     done < <(_local_roots)
+}
+
+# 面板落点之二：$SRV_ROOT/xray-panel.sh（**安装根**，用户第一眼会找的地方）。
+#
+# ★ 为什么要有这一份（§F-2）：旧行为只把面板放 $SRV_ROOT/.panel/ 或 /tmp，
+#   用户 `ls $SRV_ROOT` 看不到它，于是以为"没装"。现在两份都留：
+#     · .panel/      托管/自动更新/回退继续用它（行为完全不变）
+#     · $SRV_ROOT/   兼容副本，给人看、给人直接 `bash xray-panel.sh`
+#   只增不删：写失败只 warn，绝不让"进面板"这件事失败。
+PANEL_ROOT_COPY="$SRV_ROOT/xray-panel.sh"
+panel_land_root() { # <源面板文件>
+    local src="${1:-}" dst="$PANEL_ROOT_COPY" tmp b
+    [[ -n "$src" && -s "$src" ]] || return 1
+    # 语法不过的面板不往安装根落 —— 那会让人在安装根拿到一个起不来的文件
+    panel_sane "$src" || { warn "面板源没通过语法检查, 不落安装根 ($src)"; return 1; }
+    # 内容相同 → 一个字节都不写 (幂等；自动更新后这里会自然刷新)
+    if [[ -s "$dst" ]] && cmp -s "$src" "$dst" 2>/dev/null; then
+        return 0
+    fi
+    mkdir -p "$SRV_ROOT" 2>/dev/null \
+        || { warn "安装根建不出来, 面板没落到 $dst"; return 1; }
+    # 覆盖前留备份：安装根这份可能是用户手改过的
+    if [[ -s "$dst" ]]; then
+        b="$dst.bak-$(date +%Y%m%d-%H%M%S)"
+        cp -f "$dst" "$b" 2>/dev/null && warn "安装根旧面板已备份: $b" || true
+    fi
+    tmp="$dst.kctl-tmp.$$"
+    if cp -f "$src" "$tmp" 2>/dev/null && chmod 0755 "$tmp" 2>/dev/null \
+       && mv -f "$tmp" "$dst" 2>/dev/null; then
+        ok "面板已落到安装根: $dst"
+        return 0
+    fi
+    rm -f "$tmp" 2>/dev/null
+    warn "面板未能落到安装根 ($dst 写不进去) —— ${PANEL_MANAGED} 那份仍可用"
+    return 1
 }
 
 run_panel_update() {   # 手动: 强制取远端最新版
@@ -418,6 +455,8 @@ run_panel_update() {   # 手动: 强制取远端最新版
         2)  warn "暂时连不上 GitHub —— 保留本机这份 (不影响使用)" ;;
         *)  warn "这次没更新成, 保留本机这份" ;;
     esac
+    # 安装根那份兼容副本跟着刷新（托管副本是自动更新/回退的落脚点，它不变）
+    [[ -s "$PANEL_MANAGED" ]] && { panel_land_root "$PANEL_MANAGED" || true; }
     # ★ kctl 与面板是同一个仓库、同一次发布 —— 用户明说"更新面板"的时候
     #   顺手把它一并刷到远端最新版 (强制远端, 不吃"本地优先")。
     #   这样老机器 (根本还没有 kctl) 走 update-panel 也能补上;
@@ -454,6 +493,8 @@ run_panel_rollback() {
     chmod +x "$PANEL_MANAGED" 2>/dev/null
     ok "已回退到 $(basename "$b")"
     [[ -n "$cur" ]] && say "回退前的版本也备份了: $cur"
+    # 安装根兼容副本跟着回退，别让两处跑不同版本
+    panel_land_root "$PANEL_MANAGED" || true
     say "**重新进入面板后生效** (当前这份还在内存里跑)"
 }
 
@@ -467,6 +508,15 @@ show_panel_status() {
     fi
     local n; n=$(ls -1 "$PANEL_PREV"/xray-panel.sh.* 2>/dev/null | grep -c .)
     say "可回退备份: ${n:-0} 份  ($PANEL_PREV)"
+    if [[ -s "$PANEL_ROOT_COPY" ]]; then
+        if [[ -s "$PANEL_MANAGED" ]] && cmp -s "$PANEL_ROOT_COPY" "$PANEL_MANAGED" 2>/dev/null; then
+            ok "安装根副本: $PANEL_ROOT_COPY (与托管副本同内容)"
+        else
+            warn "安装根副本: $PANEL_ROOT_COPY (与托管副本不同内容，下次进面板会刷新)"
+        fi
+    else
+        say "安装根副本: 尚未落盘 ($PANEL_ROOT_COPY)"
+    fi
     [[ -s "$PANEL_DIR/VERSION" ]] && say "版本文件: $(head -1 "$PANEL_DIR/VERSION")"
 }
 
@@ -624,6 +674,11 @@ run_server() {
     local kremote=0
     (( upd == 1 && rc == 0 )) && kremote=1
     kctl_land "$SRV_ROOT" "$kremote" || true
+
+    # ★ 面板本身也往安装根落一份（§F-2）：$SRV_ROOT/xray-panel.sh。
+    #   .panel/ 托管副本照旧（自动更新/回退走它），安装根这份是"用户找得到"
+    #   的兼容入口。失败只 warn，绝不挡住 exec 进面板。
+    panel_land_root "$p" || true
 
     exec bash "$p"
 }
