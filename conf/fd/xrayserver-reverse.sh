@@ -6,6 +6,21 @@
 #
 # 用法: bash xrayserver-reverse.sh
 # 测试: REV_BASE_DIR=/tmp/xrev bash xrayserver-reverse.sh
+#
+# ★ routing 只许一份，且只许 conf/out-routing.json（2026-12-10）
+#   `xray -confdir` 合并多个片段时 **routing 是 Override 语义**：按文件名顺序
+#   后面加载的片段只要带顶层 "routing"，就把前面整份 routing **替换掉**
+#   （不是合并 rules）。上游报告:
+#   https://github.com/XTLS/Xray-core/issues/4593
+#   （原文 "overwrites the whole array by the last file where routing rules
+#   mentioned"；任务背景引用的 #1381 是同族的"配置热控制"讨论，相关还有 #6642）
+#
+#   以前这个脚本是"找最后一个带 routing 的文件往里写"——找到的那份不一定是
+#   内核最后加载的那份，写进去的规则可能被别的片段整份覆盖，而屏幕上一切正常：
+#   隧道建好了、配置校验 OK、分流却是错的。现在只认 conf/out-routing.json，
+#   找不到就**报错退出**，不再猜、也不再顺手新建第二份 routing。
+#   静态闸门: tools/check_routing_single.sh（已挂进 tools/prepush_check.sh）；
+#   面向维护者的说明: docs/MAINTAINER.md §8.5。
 # ============================================================
 
 set -e
@@ -220,21 +235,29 @@ EOF
 }
 
 # ---------------- routing 合并 ----------------
-# 家侧 out-routing.json 或其他 routing 文件: 幂等加入 portal -> reverse-out 规则
+# 只写 conf/out-routing.json（唯一允许的 routing 载体），幂等加入 portal -> reverse-out 规则。
+# 为什么不再"找最后一个带 routing 的文件"：confdir 是 Override 语义，谁最后加载谁
+# 整份覆盖，写进别处的规则会被静默丢掉（见文件头注释与 docs/MAINTAINER.md §8.5）。
 merge_routing() {
-    local rt_file="$CONF_DIR/out-routing.json"
-    # 找现有 routing 文件（最后读的为准）
-    local last_rt=""
+    local last_rt="$CONF_DIR/out-routing.json"
+    if [ ! -f "$last_rt" ]; then
+        print_error "找不到 $last_rt —— 本脚本只允许把 routing 写进这一份文件"
+        print_error "confdir 是 Override 语义：新建/猜第二份 routing 会把整机分流覆盖掉，所以不猜了"
+        print_error "修法：先跑 conf/outbound.sh 做一次绑定（会创建它），或手工创建："
+        echo "  printf '{\"routing\":{\"rules\":[]}}\\n' > $last_rt" >&2
+        exit 1
+    fi
+    # 别的片段也带 routing 时按文件名顺序可能整份覆盖它 —— 这里只警告、不改别人的
+    # 文件（真正的阻断在 tools/check_routing_single.sh）。
+    local f base
     for f in "$CONF_DIR"/*.json; do
+        [ -f "$f" ] || continue
+        [ "$f" = "$last_rt" ] && continue
         if grep -q '"routing"' "$f" 2>/dev/null; then
-            last_rt="$f"
+            base="$(basename "$f")"
+            print_warn "发现第二份 routing: $base （confdir 下会互相覆盖，见 #4593）"
         fi
     done
-    if [ -z "$last_rt" ]; then
-        rt_file="$CONF_DIR/out-routing.json"
-        echo '{"routing":{"rules":[]}}' > "$rt_file"
-        last_rt="$rt_file"
-    fi
     # jq 同步: 把每个 rev-portal-XX 入站 → reverse-out-XX 规则加进 rules
     if ! command -v jq >/dev/null 2>&1; then
         print_error "需要 jq"; return 1

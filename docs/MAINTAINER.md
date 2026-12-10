@@ -11,7 +11,8 @@
    （让 `kctl.sh` 判定为沙箱，绝不重启生产单元）。
 2. **改完必须跑闸门**：`bash tools/prepush_check.sh <候选目录> [被测目录]`，
    退出码 0 才推。它串了语法、shellcheck、SIGPIPE 早退管道、泄漏、候选==被测、
-   发布包一致性、`check_libs.sh`、`ui_probe.py`。
+   发布包一致性、routing 唯一性（`check_routing_single.sh`，confdir 是 Override
+   语义，见 §8.5）、`check_libs.sh`、`ui_probe.py`。
 3. **示例只用占位**：服务器 `198.51.100.10`、域名 `example.com`、RFC 5737 网段。
    真实 IP/域名/凭据一律不许进仓库（历史上有过，后来专门清洗过多轮）。
 
@@ -253,7 +254,43 @@ node_build.py to_mihomo.py nodes.py share_meta.py preset.sh` 等，按需 fetch 
 - 发布包忘重打、`__pycache__`/私钥/凭据被带进树、裸早退管道 —— prepush 都会红，
   红就是不要推，不是"先推了再说"。
 
-### 8.5 其它
+### 8.5 只能有一份 routing 文件（confdir 是 Override 语义）
+
+`xray -confdir` 合并多个片段时，**`routing` 是整份替换**：按文件名顺序，后面加载的
+片段只要带顶层 `"routing"`，就把前面整份 routing 覆盖掉 —— 不是把 `rules` 合并。
+上游报告：[XTLS/Xray-core#4593](https://github.com/XTLS/Xray-core/issues/4593)
+（原文 "overwrites the whole array by the last file where routing rules mentioned"）；
+任务背景引用的 [#1381](https://github.com/XTLS/Xray-core/issues/1381) 是同族的
+"配置热控制"讨论，相关还有 [#6642](https://github.com/XTLS/Xray-core/issues/6642)。
+
+后果：一条新片段带了 `routing` → `conf/out-routing.json` 的整机分流被**静默替换** →
+节点看着在跑、`xray run -test` 依然 `Configuration OK.`、分流/绕过全错。这是
+"静默灾难"，不是"多写了点配置"。
+
+规矩：
+
+- routing 只放 `conf/out-routing.json` **一份**；别的片段用的规则必须并进它。
+- 别写空 `"routing": {}` / `{"rules":[]}` 的片段：实测它**同样**触发 Override，
+  只要文件名排在持有规则的那份之后，就会把 `rules` 整份清空（合并后 = 0 条）。
+- `conf/fd/xrayserver-reverse.sh` 也只写 `conf/out-routing.json`，找不到就报错退出
+  （以前"找最后一个带 routing 的文件"是错的：那份不一定最后加载，写进去会被覆盖）。
+- `-confdir` 只读**顶层** `*.json`，不递归子目录（本机 26.11.9 实测）；放进
+  `conf/fd/*.json` 的 routing 等于没写。
+
+验证（不依赖网络，可在 check 阶段跑）：
+
+```bash
+bash tools/check_routing_single.sh                          # 仓库 conf/
+bash tools/check_routing_single.sh /root/catmi/xray/conf    # 真机 confdir
+```
+
+判据：非空 routing 文件 > 1 → 红；空 routing 排在 owner 之后 → 红；本机有内核时用
+`xray run -dump -confdir` 把合并后的 `routing.rules` 条数与唯一那份 routing 文件的
+条数比对，不一致 → 红。没有内核（或 conf 顶层没有 JSON）时只做静态计数，并**明确
+注明"未做 dump 校验"**，不假装验过。已挂进 `tools/prepush_check.sh` 第 4d 步，
+**阻断**。
+
+### 8.6 其它
 
 - `scripts/` 是空目录，git 不跟踪空目录：放进去的东西**不会被提交/分发**。
 - `server node create` 的退出码与契约有偏差：`CONFLICT`→4、`TIMEOUT`→6；

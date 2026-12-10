@@ -221,6 +221,29 @@ else
     warn "找不到 Client/tools/selftest-panel-auth.py"
 fi
 
+# ---------------------------------------------------------------- 4d. routing 唯一性
+head1 "routing 唯一性闸门 (confdir 是 Override 语义)"
+#
+# 背景: `xray -confdir` 合并多个片段时, routing 是**整份替换**而不是合并
+# (上游 #4593: "overwrites the whole array by the last file where routing
+# rules mentioned")。于是一条新片段只要带了 routing, 就会把
+# conf/out-routing.json 里的整机分流**静默替换**掉: 节点看着在跑、分流全错,
+# 而且 -test 依然是 Configuration OK。这类"静默灾难"必须在这里是**阻断项**,
+# 不能靠"记得只看 out-routing.json"这条口头约定。
+#
+# 闸门本体: tools/check_routing_single.sh (静态计数 + 本机有内核时 dump 守恒)。
+if [ ! -d "$CAND/conf" ]; then
+    warn "候选里没有 conf/, routing 闸门跳过"
+elif [ ! -f "$CAND/tools/check_routing_single.sh" ]; then
+    bad "缺 tools/check_routing_single.sh（routing 唯一性闸门）"
+elif ( cd "$CAND" && timeout 180 bash tools/check_routing_single.sh "$CAND/conf" ) >/tmp/pp_routing 2>&1; then
+    tail -1 /tmp/pp_routing | sed 's/^/  /'
+    ok "conf 里最多一份非空 routing (Override 语义下不会互相覆盖)"
+else
+    bad "routing 闸门红: 多份/被清空的 routing 会静默改掉整机分流"
+    sed -n '1,30{s/^/        /;p}' /tmp/pp_routing
+fi
+
 # ---------------------------------------------------------------- 5. 测试套件
 head1 "测试套件 tools/check_libs.sh"
 if [ -f "$TESTED/tools/check_libs.sh" ]; then
