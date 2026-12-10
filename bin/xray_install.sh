@@ -8,10 +8,13 @@
 #   3. 安装 / 更新 Xray 内核 (xrayls)
 #   4. 创建基础配置 00-base.json（零节点可运行）
 #   5. 创建并维护 xrayls.service
-#   6. 验证并启动
+#   6. 安装终端面板 / 命令层 / 节点脚本（安装清单，见 SCRIPTS_MANIFEST）
+#   7. 验证并启动
 #
 # Reality / XHTTP / WS / Nginx / Caddy / TLS 反代等
-# 全部属于后续独立节点脚本职责，本脚本不做、不碰。
+# 全部属于后续独立节点脚本职责，本脚本不做、不碰；
+# 但它**必须把入口脚本放到安装根**（第 6 步）—— 否则用户装完内核后
+# 既没有终端面板，也没有 conf/node.sh 让 kctl 能删节点。
 #
 # 幂等性约定：
 #   - 只管理自己的文件：00-base.json、xrayls.service、xrayls 内核
@@ -43,7 +46,7 @@ SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 XRAY_REPO_API="https://api.github.com/repos/XTLS/Xray-core/releases/latest"
 XRAY_INSTALLER="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
 BASE_CONF="$CONF_DIR/00-base.json"
-STEP_TOTAL=6
+STEP_TOTAL=7
 TMP="/tmp/xray_install.$$"
 
 # ---------------------------------------------------------
@@ -59,7 +62,7 @@ TMP="/tmp/xray_install.$$"
 #
 # ★ 这一整块**放在主流程之前**, 而且不依赖后面定义的函数:
 #   原来放在 current_version() 定义之后, 于是 `rollback` 会先打印
-#   "[1/6] 检查系统 / [2/6] 创建目录 / [3/6] 安装 Xray 内核" 再执行回退 ——
+#   "[1/7] 检查系统 / [2/7] 创建目录 / [3/7] 安装 Xray 内核" 再执行回退 ——
 #   看起来像"它正在安装内核", 用户根本不敢按。
 # ---------------------------------------------------------
 CORE_BACKUP_KEEP=5
@@ -141,15 +144,192 @@ rollback_core() {
     return 0
 }
 
+# =========================================================
+# 终端面板 / 命令层 / 节点脚本 —— **安装清单**
+#
+# ★ 为什么必须在这里（2026-12-10 真机验证结论）：
+#   本脚本原来是**纯内核安装器**：只装 xrayls、conf/00-base.json、systemd 单元。
+#   而"用户真正看得见的东西"不在任何安装器的清单里 ——
+#       xray-panel.sh   终端面板
+#       kctl.sh         命令层（面板与 PCC 的唯一数据来源）
+#       conf/node.sh    节点管理 + **删除**入口（kctl server node remove 的真前提）
+#       conf/mknode.sh  建节点入口（kctl server node create 的真前提）
+#       conf/batch.sh   批量节点入口
+#       conf/lib/*      上面这些脚本共用的库
+#   后果不是"少个文件"，而是**功能成片消失**：RN 真机实测内核在跑、kctl 在，
+#   但 `ls /root/catmi/xray/xray-panel.sh` → 不存在（用户原话："xray 明明有
+#   终端面板，是没安装还是什么原因？"），同时 conf/node.sh 缺失让 kctl 的
+#   server.node.remove 自报 UNSUPPORTED，删除功能整条不可用。
+#
+# ★ 源从哪来：优先**本脚本旁边的仓库树**（从检出里跑 bin/xray_install.sh 时，
+#   上级目录就是仓库根）。**默认不联网** —— 内核安装器不该顺带分发面板；
+#   机器上只有 bin/xray_install.sh 一份文件时如实报"没有源、跳过"，不假装装过。
+#   要补齐请用 install.sh（它才是分发面板的入口），或用
+#   XRAY_SCRIPTS_SRC=<仓库根> 指定源。
+# ★ 幂等：内容相同就一个字节都不写；覆盖前把旧文件备份到
+#   $INSTALL_DIR/backup/scripts/<时间戳>/（按相对路径保留）。
+# ★ 失败绝不阻断内核安装：这些是锦上添花，内核起不来才是事故。
+# =========================================================
+SCRIPTS_SRC_DIR="${XRAY_SCRIPTS_SRC:-}"
+SCRIPTS_BACKUP_DIR=""
+SCRIPTS_MANIFEST=(
+    "xray-panel.sh"
+    "kctl.sh"
+    "conf/node.sh"
+    "conf/mknode.sh"
+    "conf/batch.sh"
+)
+# 目录型条目：整棵复制 —— conf/lib 少一个 nodes.py / print.sh，node.sh 就起不来
+SCRIPTS_DIR_MANIFEST=("conf/lib")
+
+_scripts_src_root() {  # 打印仓库根（同时有 xray-panel.sh 与 kctl.sh）
+    local self c
+    self="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd -P)" || self="."
+    for c in "$SCRIPTS_SRC_DIR" "$(dirname "$self")" "$self" "$INSTALL_DIR/.src"; do
+        [[ -n "$c" && -d "$c" ]] || continue
+        if [[ -f "$c/xray-panel.sh" && -f "$c/kctl.sh" ]]; then
+            printf '%s' "$c"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 落一个文件：0 = 写入, 1 = 内容一致跳过, 2 = 失败
+_scripts_install_one() { # <源> <目标> <权限>
+    local src="$1" dest="$2" mode="${3:-0755}" rel
+    if [[ -f "$dest" ]] && cmp -s "$src" "$dest" 2>/dev/null; then
+        return 1
+    fi
+    mkdir -p "$(dirname "$dest")" 2>/dev/null || return 2
+    if [[ -f "$dest" ]]; then
+        rel="${dest#"$INSTALL_DIR"/}"
+        mkdir -p "$SCRIPTS_BACKUP_DIR/$(dirname "$rel")" 2>/dev/null
+        cp -a "$dest" "$SCRIPTS_BACKUP_DIR/$rel" 2>/dev/null || true
+    fi
+    cp -f "$src" "$dest.tmp" 2>/dev/null || { rm -f "$dest.tmp"; return 2; }
+    chmod "$mode" "$dest.tmp" 2>/dev/null
+    if ! mv -f "$dest.tmp" "$dest" 2>/dev/null; then
+        rm -f "$dest.tmp"
+        return 2
+    fi
+    return 0
+}
+
+scripts_deploy() {  # [--dry-run]
+    local dry=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --dry-run|-n) dry=1; shift ;;
+            *) print_error "scripts-deploy 不认的参数：$1（可用：--dry-run）"; return 2 ;;
+        esac
+    done
+
+    local src rel f rc existed
+    local n_new=0 n_upd=0 n_same=0 n_fail=0
+    local -a files=()
+
+    if ! src="$(_scripts_src_root)"; then
+        print_warn "本机没有仓库脚本源（只找到 bin/xray_install.sh 这一份）—— 面板/命令层本次跳过"
+        print_warn "  补齐办法：跑一次 install.sh，或从仓库把 xray-panel.sh / kctl.sh / conf/ 放到 $INSTALL_DIR"
+        return 0
+    fi
+    print_info "脚本源：$src"
+
+    for rel in "${SCRIPTS_MANIFEST[@]}"; do
+        [[ -f "$src/$rel" ]] && files+=("$rel")
+    done
+    for rel in "${SCRIPTS_DIR_MANIFEST[@]}"; do
+        [[ -d "$src/$rel" ]] || continue
+        while IFS= read -r f; do
+            files+=("${f#"$src"/}")
+        done < <(find "$src/$rel" -type f -not -path '*/__pycache__/*' 2>/dev/null | sort)
+    done
+
+    if [[ ${#files[@]} -eq 0 ]]; then
+        print_warn "源里没有可装的脚本（$src）—— 跳过"
+        return 0
+    fi
+
+    SCRIPTS_BACKUP_DIR="$INSTALL_DIR/backup/scripts/$(date +%Y%m%d-%H%M%S)"
+
+    for rel in "${files[@]}"; do
+        local s="$src/$rel" d="$INSTALL_DIR/$rel" mode=0755
+        case "$rel" in
+            *.py) mode=0644 ;;
+        esac
+        existed=0
+        [[ -f "$d" ]] && existed=1
+
+        if [[ "$dry" == "1" ]]; then
+            if (( existed )) && cmp -s "$s" "$d" 2>/dev/null; then
+                printf '  [dry-run] 不变   %s\n' "$rel"
+                n_same=$((n_same + 1))
+            elif (( existed )); then
+                printf '  [dry-run] 更新   %s\n' "$rel"
+                n_upd=$((n_upd + 1))
+            else
+                printf '  [dry-run] 新增   %s\n' "$rel"
+                n_new=$((n_new + 1))
+            fi
+            continue
+        fi
+
+        _scripts_install_one "$s" "$d" "$mode"
+        rc=$?
+        if [[ $rc -eq 0 ]]; then
+            if (( existed )); then
+                n_upd=$((n_upd + 1))
+                printf '  [更新] %s\n' "$rel"
+            else
+                n_new=$((n_new + 1))
+                printf '  [新增] %s\n' "$rel"
+            fi
+        elif [[ $rc -eq 1 ]]; then
+            n_same=$((n_same + 1))
+        else
+            n_fail=$((n_fail + 1))
+            print_warn "写入失败：$rel → $d"
+        fi
+    done
+
+    if [[ "$dry" == "1" ]]; then
+        print_info "预演结果：新增 $n_new / 更新 $n_upd / 不变 $n_same（未写任何文件）"
+        return 0
+    fi
+
+    print_info "面板/脚本层：新增 $n_new / 更新 $n_upd / 不变 $n_same / 失败 $n_fail"
+
+    # 装完自检：三件"缺了就让功能整片消失"的文件必须在位且语法过得去
+    local miss="" need
+    for need in xray-panel.sh kctl.sh conf/node.sh; do
+        [[ -f "$INSTALL_DIR/$need" ]] || miss+=" $need"
+    done
+    if [[ -n "$miss" ]]; then
+        print_warn "仍缺:$miss —— 终端面板/删节点会不完整"
+    else
+        print_info "面板与命令层已就位：xray-panel.sh + kctl.sh + conf/node.sh"
+        print_info "  进面板：bash $INSTALL_DIR/xray-panel.sh"
+    fi
+    for need in xray-panel.sh kctl.sh conf/node.sh; do
+        [[ -f "$INSTALL_DIR/$need" ]] || continue
+        bash -n "$INSTALL_DIR/$need" 2>/dev/null || print_warn "语法检查不过（bash -n）：$need"
+    done
+    [[ -d "$SCRIPTS_BACKUP_DIR" ]] && print_info "被覆盖文件的备份：$SCRIPTS_BACKUP_DIR"
+    return 0
+}
+
 # ---------------------------------------------------------
 # 带参数 -> 只做这一件事就退出; 不带参数 -> 走完整安装流程。
 # 放在这里(主流程之前、路径定义之后)是为了让 rollback **不打印安装步骤**。
 # ---------------------------------------------------------
 case "${1:-}" in
-    rollback)     rollback_core "${2:-}"; exit $? ;;
-    list-backups) list_core_backups;      exit $? ;;
-    "")           : ;;
-    *) print_error "未知参数：$1（可用：rollback [版本] | list-backups）"; exit 2 ;;
+    rollback)       rollback_core "${2:-}"; exit $? ;;
+    list-backups)   list_core_backups;      exit $? ;;
+    # 只装面板/命令层/节点脚本（不动内核、不重启服务）
+    scripts-deploy) shift; scripts_deploy "$@"; exit $? ;;
+    "")             : ;;
+    *) print_error "未知参数：$1（可用：rollback [版本] | list-backups | scripts-deploy [--dry-run]）"; exit 2 ;;
 esac
 mkdir -p "$TMP"
 REL_TMP="$TMP/install-release.log"
@@ -164,7 +344,7 @@ die() {
 }
 
 # =========================================================
-# [1/6] 系统环境检查
+# [1/7] 系统环境检查
 # =========================================================
 S=0
 section() {
@@ -227,7 +407,7 @@ ensure_cmds
 print_info "系统检查通过（架构：${CPU_ARCH}）"
 
 # =========================================================
-# [2/6] 创建 Xray 基础目录
+# [2/7] 创建 Xray 基础目录
 # =========================================================
 section "创建目录"
 
@@ -236,7 +416,7 @@ mkdir -p "$CONF_DIR" "$LOG_DIR" "$OUT_DIR" \
 print_info "目录就绪：$CONF_DIR / $LOG_DIR / $OUT_DIR"
 
 # =========================================================
-# [3/6] 安装 / 更新 Xray 内核
+# [3/7] 安装 / 更新 Xray 内核
 #       幂等：已安装且为最新版本时跳过；旧版本才更新
 # =========================================================
 section "安装 Xray 内核"
@@ -337,13 +517,13 @@ else
     fi
 fi
 
-[[ -x "$BIN" ]] || die "内核二进制不存在：$BIN" "检查步骤 [3/6] 的输出"
+[[ -x "$BIN" ]] || die "内核二进制不存在：$BIN" "检查步骤 [3/7] 的输出"
 
 # geo 数据由官方安装在 /usr/local/share/xray，供 geosite / geoip 路由使用
 [[ -d /usr/local/share/xray ]] && export XRAY_LOCATION_ASSET=/usr/local/share/xray
 
 # =========================================================
-# [4/6] 创建基础配置（仅管理 00-base.json，绝不触碰节点文件）
+# [4/7] 创建基础配置（仅管理 00-base.json，绝不触碰节点文件）
 # =========================================================
 section "创建基础配置"
 
@@ -394,7 +574,7 @@ fi
 #   e.g. 10-reality.json / 20-xhttp.json —— 本次绝不创建。
 
 # =========================================================
-# [5/6] 安装并维护 xrayls.service
+# [5/7] 安装并维护 xrayls.service
 #       幂等：内容一致不重写；否则写入并 daemon-reload + enable
 # =========================================================
 section "安装 systemd 服务"
@@ -439,7 +619,18 @@ else
 fi
 
 # =========================================================
-# [6/6] 配置验证并启动
+# [6/7] 安装终端面板 / 命令层 / 节点脚本
+#
+# 用户装完内核的第一件事就是"面板在哪"。这一步把 xray-panel.sh（kctl 薄壳）、
+# kctl.sh 与 conf/{node,mknode,batch}.sh + conf/lib 落到安装根 —— 否则内核在跑，
+# 终端却既没有面板、也删不了节点（kctl server node remove 缺 conf/node.sh）。
+# 失败只告警，不阻断内核启动。
+# =========================================================
+section "安装终端面板与脚本层"
+scripts_deploy || print_warn "面板/脚本层没装全 —— 内核不受影响，但终端面板可能点不动（原因见上面每条）"
+
+# =========================================================
+# [7/7] 配置验证并启动
 # =========================================================
 section "验证并启动"
 
@@ -447,7 +638,7 @@ section "验证并启动"
 "$BIN" -version >/dev/null 2>&1 || die "内核无法执行：$BIN" "$BIN -version"
 
 # 2) 基础配置存在且 JSON 合法
-[[ -f "$BASE_CONF" ]] || die "缺少基础配置 $BASE_CONF" "检查步骤 [4/6]"
+[[ -f "$BASE_CONF" ]] || die "缺少基础配置 $BASE_CONF" "检查步骤 [4/7]"
 if ! "$BIN" -test -config "$BASE_CONF" >/dev/null 2>&1; then
     print_error "基础配置 $BASE_CONF 验证失败，原因："
     "$BIN" -test -config "$BASE_CONF" 2>&1 | tail -5

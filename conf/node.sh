@@ -530,7 +530,17 @@ node_delete() {
     # ★ 旧交互要求再输一遍节点名, 理由是"防手滑"。但节点名刚才是**编号选**
     #   出来的 —— 让用户为了一次编号选择再去手打一遍同样的字符串, 防的是
     #   手滑, 罚的是记忆。SB / M 两边都用 yes, 行为一致。
-    if ! ui_confirm "删除节点 $tag ?"; then
+    #
+    # ★ 机器调用不再问人 (2026-12-10): kctl server node remove 用
+    #   `bash node.sh delete <tag> </dev/null` 调本函数, 而 ui_confirm 见 EOF
+    #   就返回"取消" —— 于是 PCC / 面板的删除**永远**失败, 报的是
+    #   "删除节点失败: 已取消"(kctl INTERNAL)。节点名是调用方在 argv 里点名的,
+    #   等于已经确认过一次; 这里再要一句 yes 只会让自动化彻底不可用。
+    #   判据写在入口 (delete 分支): 显式 --yes/-y、NODE_ASSUME_YES=1、
+    #   或 stdin 不是终端。菜单里的删除 (stdin 是终端) 仍然要人输入 yes。
+    if [[ "${_NODE_ASSUME_YES:-0}" == "1" ]]; then
+        printf "  %s非交互调用, 已跳过确认 (%s)%s\n" "${_DIM:-}" "$tag" "${_RST:-}" >&2
+    elif ! ui_confirm "删除节点 $tag ?"; then
         info "已取消"
         return 1
     fi
@@ -858,10 +868,20 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         list)   node_list ;;
         show)   node_show "${2:?用法: node.sh show <tag>}" ;;
         rename) node_rename "${2:?}" "${3:?}" ;;
-        delete) node_delete "${2:?}" ;;
+        delete)
+            # 机器调用必须能删掉一个**已经点名给出**的节点:
+            #   bash node.sh delete <tag> [--yes]   /   NODE_ASSUME_YES=1
+            #   stdin 非终端（kctl 用 </dev/null 调本脚本）= 视为已确认。
+            # 菜单路径 (node_menu -> node_delete) 不经过这里, stdin 是终端,
+            # 所以交互确认不受影响。
+            _NODE_ASSUME_YES=0
+            [[ "${3:-}" == "--yes" || "${3:-}" == "-y" ]] && _NODE_ASSUME_YES=1
+            [[ "${NODE_ASSUME_YES:-0}" == "1" ]] && _NODE_ASSUME_YES=1
+            [[ -t 0 ]] || _NODE_ASSUME_YES=1
+            node_delete "${2:?用法: node.sh delete <tag> [--yes]}" ;;
         delete-all) node_delete_all ;;
         orphans) check_orphan_nginx ;;
         menu)   node_menu ;;
-        *) echo "用法: node.sh [menu|list|show <tag>|rename <tag> <新名>|delete <tag>|delete-all|orphans]" >&2; exit 1 ;;
+        *) echo "用法: node.sh [menu|list|show <tag>|rename <tag> <新名>|delete <tag> [--yes]|delete-all|orphans]" >&2; exit 1 ;;
     esac
 fi
