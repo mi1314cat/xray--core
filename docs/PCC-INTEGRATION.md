@@ -347,3 +347,92 @@ bash /root/catmi/xray/kctl.sh server node remove --name x-vless01-REALITY --json
 通过标准：`ok:true` 且 `message` 与现场一致；失败时 `code` 能区分"参数错 / 未
 支持 / 不存在 / 内部"，而不是一律 1。**任何"退出码 0 但产物不在"都按失败处理**
 （create 已内置该复核）。
+
+## 12. 已知约束（回落目标 / 伪装页）
+
+这一节是 2026-12-10 新增的**硬约束**，由用户明确要求：
+
+> "dest 指向远端真站 → 服务器变免费中转，这个一定要制止。"
+
+### 12.1 `fallback_dest` 只能是本机（INVALID_ARGUMENT(2)）
+
+`server node create`（含 `--params` 通道）在调 `conf/mknode.sh` **之前**校验
+`fallback_dest`，只接受：
+
+| 写法 | 例子 | 说明 |
+|---|---|---|
+| 纯端口 | `18080` | 等价 `127.0.0.1:18080`（内核侧 dest 直接写端口号） |
+| 回环地址 + 端口 | `127.0.0.1:18080`、`127.0.0.2:8080`、`[::1]:8080` | `127.0.0.0/8` 整段都算回环 |
+| 本机网卡地址 + 端口 | `192.0.2.20:18080` | 由 `ip -o addr` / `hostname -I` 现算，不是硬编码 |
+| 本机别名 | `localhost:18080` | 只放行这一个名字 |
+
+**明确拒绝**（`INVALID_ARGUMENT(2)` + `data.field=fallback_dest`）：
+
+- 任何域名：`example.com:8080`、`www.example.org:443` → `data.reason=remote_dest`；
+- 任何公网 IP（含 IPv4/IPv6 字面量）：`198.51.100.10:8080`、`[2001:db8::1]:443`
+  → `data.reason=remote_dest`；
+- 形态错误：`0`、`70000`、`127.0.0.1`（没端口）、`/var/www/html`（路径）、
+  unix socket → `data.reason=bad_dest`。
+
+人话原文（PCC / UI 应原样转述）：
+
+> 回落目标必须是本机端口，不能指向外部站点，否则这台机器会变成别人的免费中转。
+
+为什么必须拦：Xray 的 fallback 是"**非本协议流量原样转发到 dest**"。dest 指向
+远端真站 = 这台机器成了那个站点的公开中转（别人把域名解析到你这里，流量经你
+出去），既违背"伪装页"的本意，也把资源与责任一起转嫁给了部署者。
+
+自测：`bash tools/check_fallback_local.sh`（临时安装根 + 假 mknode，不碰真实内核）。
+
+### 12.2 三个 "dest" 不是一回事（最容易混错的地方）
+
+| 名字 | 指向 | 谁提供 | 能不能用本地静态页 |
+|---|---|---|---|
+| Reality `dest` / `serverName` | **外部真实 TLS 站点**（握手伪装目标） | Reality 域名池（一键脚本 `domains.sh` 的 `random_website()`；mihomo 侧落成 `reality_dest_cache.tsv` / `ALL_REALITY_DEST`） | ❌ 必须外部真站 |
+| fallback `dest` | **本机端口**（静态页 / 本机反代） | PCC landing（默认 `127.0.0.1:18080`） | ✅ 就是给它的 |
+| Argo ingress `service` | 本机端口或静态页 | Argo 配置 | ✅ 通常指 `127.0.0.1:18080` |
+
+注：本仓库（xray）的 REALITY `--dest` 由调用方 / 批量脚本给，适配层只校验"是主机名"，
+不维护域名池；域名池的实现在一键脚本 `domains.sh` 与 mihomo 侧（同一个站点的两种落法）。
+
+**约束（明确写死）**：Reality **不能**用本地静态页做 fallback/目标。Reality 的
+握手要拿外部真站做"像真的"证书与响应；把 `dest`/`target` 指到本地静态页，
+握手直接失败（客户端看到的就是"连不上"，比没有伪装更糟）。UI 上两者必须分开：
+
+- Reality 档（`security=reality`）只显示 `--dest`（外部伪装域名），**不显示** fallback 字段；
+- TLS 档（`security=tls`）才显示 `fallback_dest`（本机端口）；
+- 想同时要"CDN + 回落伪装页"，用 TLS 入站 + `fallback_dest=18080`，不要动 Reality 的 `dest`。
+
+### 12.3 回落必须在**建节点时**写入（事后改不了）
+
+`fallbacks` 是由 `conf/lib/node_build.py:_fallbacks()` 按 `fallback_port` 生成后
+写进 `conf/<tag>.json` 的。节点创建完再改只有两条路：改 `conf/`（危险，等于
+改正在跑的入站）或重建。PCC 的 `POST /api/landing/use-for-node` 因此对**已存在
+节点**如实返回 `409 recreate_required`（"需要重建"），而不是假装改成功。
+`server node set-endpoint` **不**处理回落：它只改分享链接 / 客户端产物 / 分享
+元数据，从不写 `conf/<tag>.json`（这条在它自己的帮助里也写着）。
+
+### 12.4 与 Argo / PCC 内置静态服务的接法（**不依赖 nginx**）
+
+用户明确说"如果是 Nginx 的话就算了，我本来就有 Nginx"，所以 CDN 拓扑下的伪装
+页由 PCC 自带的静态服务提供（单例、只听回环）：
+
+```
+公网域名 ──CDN──> Argo 隧道 ──ingress──> http://127.0.0.1:18080
+                                             │
+                                 PCC landing（单例）
+                                   Host: a.example → a.html
+                                   Host: b.example → b.html
+                                   未匹配        → 内置默认页
+```
+
+- Argo 的 ingress 把 `/` 指向 `http://127.0.0.1:18080`，代理流量走**秘密路径**；
+  静态页按 `Host` 头或**路径前缀**（如 `/promo`）选页面，因此多个域名/多个节点共用
+  **同一个** 18080，不按域名各起一个服务；
+- 页面"资源库"在 PCC 的 `<data_dir>/landing/`：内置两个模板（来自用户自己的
+  1.HTML / 2.HTML）、面板上手写的页面、以及 `POST /api/landing/pages/fetch`
+  从 https 公网 URL 抓下来的页面（SSRF：只许公网、最多 3 次重定向、10s、≤512KiB）；
+- Xray 节点：`--fallback-dest 18080`（或 `18080` 纯端口）；
+- 顺序很重要：先让静态服务在 18080 上跑起来再建节点 —— `mknode` 的回落守卫在
+  "目标端口没人听"时会**静默丢弃**回落（退出码仍是 0），kctl 会复核片段里有没有
+  `"fallbacks"` 并如实报错，但最好的做法是根本别让它发生。

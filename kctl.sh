@@ -98,6 +98,38 @@ _kctl_domain_ok() { # <域名>
   return 0
 }
 
+# ---- 回落目标的本机判定 ------------------------------------------------
+#
+# ★ 2026-12-10 硬闸（用户明确要求）：fallback 的 dest **必须是本机**。
+#   把 dest 指向远端真站，等于把"别人的域名/流量"经这台机器转发出去 ——
+#   这台机器就成了别人的免费中转。所以只接受：
+#     纯端口（= 127.0.0.1:<端口>）/ 127.0.0.0/8 / ::1 / 本机网卡地址 / localhost；
+#   公网 IP 与任何域名一律 INVALID_ARGUMENT(2) + data.field=fallback_dest。
+# ★ 注意与 Reality 的 dest 区分：Reality 的 dest 是**外部真实 TLS 站点**
+#   （握手伪装目标，由内核域名池提供），与本函数的"只许本机"正好相反，
+#   两套不要混用（见 docs/PCC-INTEGRATION.md §12）。
+_kctl_local_addrs() {
+  {
+    printf '127.0.0.1\n::1\nlocalhost\n'
+    if command -v ip >/dev/null 2>&1; then
+      ip -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1
+    fi
+    hostname -I 2>/dev/null | tr ' ' '\n'
+  } 2>/dev/null | sed -e 's/%.*$//' -e 's/[[:space:]]*$//' \
+                  | tr 'A-Z' 'a-z' | grep -v '^$' | sort -u
+}
+
+_kctl_is_local_addr() { # <host>  -> 0 = 本机/回环
+  local h
+  h="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')"
+  [[ -n "$h" ]] || return 1
+  # 127.0.0.0/8 整段都是回环（127.0.0.1 只是其中最常见的一个）
+  if [[ "$h" =~ ^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+    return 0
+  fi
+  _kctl_local_addrs | grep -qxF -- "$h"
+}
+
 # ------------------------------------------------------------------ 路径发现
 _script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -298,6 +330,11 @@ print(json.dumps({
                                                              "tier=cdn（nginx 档 Xray 不终结 TLS）",
                                                              "无 ML-KEM decryption"],
                                        "violation": "INVALID_ARGUMENT(2)+data.field=fallback_dest",
+                                       # 目标只能是本机：纯端口 / 127.0.0.0-8 / ::1 / 本机网卡 IP。
+                                       # 远程域名或公网 IP → INVALID_ARGUMENT(2)，否则这台
+                                       # 机器就成了别人的免费中转（用户明确要求制止）。
+                                       "dest_scope": "local-only",
+                                       "dest_reject": "domain/public-ip -> INVALID_ARGUMENT(2)+data.field=fallback_dest",
                                        "receipt": "data.fallback（生效值 dest/xver + applied）"}}
                                   if b(cok) else
                                   {"supported": False,
@@ -2107,10 +2144,12 @@ if proto in ("vless", "trojan"):
     _fb_show = {"security": ["tls"]}
     fld("fallback_dest", "回落目标", "text", default="", group="security",
         show_if=_fb_show, advanced=True, wired=True,
-        help="非代理流量回落到哪：本地端口(如 8080)/host:port；留空 = 不回落。"
-             "「静态目录」要先有 nginx/caddy 把它跑在某个端口上 —— dest 只认 TCP 目标。"
+        help="非代理流量回落到哪：**只收本机端口** —— 纯端口 8080（等价 127.0.0.1:8080）、"
+             "127.0.0.1:8080、[::1]:8080 或本机网卡地址；留空 = 不回落。"
+             "★ **域名与公网 IP 一律拒绝**：dest 指向远端真站会让这台机器变成别人的免费中转。"
+             "「静态目录」不需要 nginx —— PCC 内置静态服务把它跑在本机端口上（默认 127.0.0.1:18080）。"
              "★ 只对 VLESS/Trojan + TLS 入站有效，且与 ML-KEM 会话加密互斥；"
-             "REALITY 用它的 target(--dest)，两套别混用。")
+             "REALITY 用它的 target(--dest)（那是**外部真域名**，与本字段相反），两套别混用。")
     fld("fallback_name", "回落 SNI 名", "text", default="", group="security",
         show_if=_fb_show, wired=False,
         help="按 SNI 名/通配回落（可选）。★ 暂未接入生成器：_fallbacks() 只发一条"
@@ -2623,20 +2662,35 @@ VLESS settings: \"fallbacks\" can not be used together with \"decryption\"。\
           '{"field":"'"$_fb_k"'","reason":"generator_not_wired","wired":false,"effective_key":"fallback_dest"}' 2
       fi
     done
-    # ⑥ 目标形态：纯端口（= 127.0.0.1:<端口>）或 host:port。生成器的 _fallbacks()
-    #    对"既不是端口、又不含冒号"的字符串是 ValueError，unix socket 还没接。
-    local _fb_ok=0 _fb_p=""
+    # ⑥ 目标形态：纯端口（= 127.0.0.1:<端口>）/ [IPv6]:port / host:port。
+    #    生成器的 _fallbacks() 对"既不是端口、又不含冒号"的字符串是 ValueError，
+    #    unix socket 还没接。
+    local _fb_ok=0 _fb_host="" _fb_p=""
     if [[ "$fb_dest" =~ ^[0-9]+$ ]]; then
       (( 10#$fb_dest >= 1 && 10#$fb_dest <= 65535 )) && _fb_ok=1
-    elif [[ "$fb_dest" =~ ^[A-Za-z0-9._-]+:[0-9]{1,5}$ ]]; then
-      _fb_p="${fb_dest##*:}"
+    elif [[ "$fb_dest" =~ ^\[([0-9A-Fa-f:]+)\]:([0-9]{1,5})$ ]]; then
+      _fb_host="${BASH_REMATCH[1]}"; _fb_p="${BASH_REMATCH[2]}"
+      (( 10#${_fb_p} >= 1 && 10#${_fb_p} <= 65535 )) && _fb_ok=1
+    elif [[ "$fb_dest" =~ ^([A-Za-z0-9._-]+):([0-9]{1,5})$ ]]; then
+      _fb_host="${BASH_REMATCH[1]}"; _fb_p="${BASH_REMATCH[2]}"
       (( 10#${_fb_p} >= 1 && 10#${_fb_p} <= 65535 )) && _fb_ok=1
     fi
     if (( ! _fb_ok )); then
       JSON=1; _json_fail INVALID_ARGUMENT \
-        "回落目标 $fb_dest 不合法：只收**本地端口**(如 8080，等价 127.0.0.1:8080) 或 **host:port**。\
-unix socket / 目录路径生成器还没接；「静态目录」要先有 nginx/caddy 把它跑在某个端口上 —— dest 只认 TCP 目标。" \
+        "回落目标 $fb_dest 不合法：只收**本机端口**(如 8080，等价 127.0.0.1:8080)、\
+**127.0.0.1:8080**、**[::1]:8080** 或本机网卡地址。unix socket / 目录路径生成器还没接；\
+「静态目录」由 PCC 的内置静态服务跑在一个本机端口上（默认 127.0.0.1:18080）—— dest 只认 TCP 目标。" \
         '{"field":"fallback_dest","reason":"bad_dest","value":"'"$fb_dest"'"}' 2
+    fi
+    # ⑦ **硬闸：回落目标必须是本机**（2026-12-10 用户要求）。
+    #    dest 指向远端真站 = 这台机器变成别人的免费中转 —— 公网 IP 与任何域名
+    #    一律拒（纯端口已经等价 127.0.0.1，不需要再判）。主机名只放行 localhost。
+    if [[ -n "$_fb_host" ]] && ! _kctl_is_local_addr "$_fb_host"; then
+      JSON=1; _json_fail INVALID_ARGUMENT \
+        "回落目标 $_fb_host:$_fb_p 指向的不是本机 —— 回落目标必须是本机端口，不能指向外部站点，\
+否则这台机器会变成别人的免费中转。本机写法：纯端口 8080（= 127.0.0.1:8080）、127.0.0.1:8080、\
+[::1]:8080 或本机网卡地址；域名与公网 IP 一律不收。" \
+        '{"field":"fallback_dest","reason":"remote_dest","value":"'"$fb_dest"'","host":"'"$_fb_host"'"}' 2
     fi
   fi
 
