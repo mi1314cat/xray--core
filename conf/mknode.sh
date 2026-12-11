@@ -1564,13 +1564,14 @@ mk_run() {
                 MK_DOMAIN="$domain" MK_TIER="$tier" \
                 MK_CERT_FILE="$cert_file" MK_KEY_FILE="$key_file" MK_CERT_PIN="$cert_pin" \
                 MK_FALLBACK_PORT="$fallback_port" MK_ENH="$enh" \
+                MK_FALLBACKS="${MK_FALLBACKS:-}" \
                 MK_CERT_TRUSTED="$cert_trusted" \
                 MK_DECRYPTION="$mk_dec" MK_CLIENT_ENC="$mk_cli_enc" \
                 MK_MLDSA_SEED="$mldsa_seed" MK_MLDSA_VERIFY="$mldsa_verify" \
                 MK_XHTTP_MODE="$xhttp_mode" MK_ECH="$mk_ech" \
                 MK_DEST="${MK_DEST:-}" MK_SERVER_ADDR="${MK_SERVER_ADDR:-}" \
                 python3 - <<'PY'
-import json, os
+import json, os, sys
 proto = os.environ["MK_PROTOCOL"]; cred = os.environ.get("MK_CRED", "")
 opts = {"protocol": proto, "transport": os.environ["MK_TRANSPORT"],
         "security": os.environ["MK_SECURITY"], "tag": os.environ["MK_TAG"],
@@ -1592,6 +1593,26 @@ if _cf and _kf:
 _fb = os.environ.get("MK_FALLBACK_PORT", "").strip()
 if _fb:
     opts["fallback_port"] = _fb
+# ★ 多路回落 (契约 R2-3 §3.2): MK_FALLBACKS = **JSON 数组文本**, 每条
+#   {dest,name,alpn,path,xver}。数组顺序**原样**透传（内核按 (name,alpn,path)
+#   三级精确匹配, 不是按顺序 —— 见 docs/PCC-INTEGRATION.md §12.5）——
+#   校验/归一化只有一份真源 (conf/lib/node_build.py:_fallbacks), 不在 bash
+#   里再写第二份口径。上面那个 MK_FALLBACK_PORT 是老字段, 生成器会把它
+#   等价**追加到数组末尾** (不覆盖)。
+#   解析失败必须当场说清楚: 否则 opts 里就悄悄少了一个字段, 调用方以为
+#   "写了 3 条回落"而片段里一条都没有 (本项目最难查的那类缺陷)。
+_fbs = os.environ.get("MK_FALLBACKS", "").strip()
+if _fbs:
+    try:
+        _parsed = json.loads(_fbs)
+    except Exception as _e:
+        sys.stderr.write("MK_FALLBACKS 不是合法 JSON: %s\n" % _e)
+        raise SystemExit(1)
+    if not isinstance(_parsed, list):
+        sys.stderr.write("MK_FALLBACKS 必须是 JSON 数组, 得到 %s\n"
+                         % type(_parsed).__name__)
+        raise SystemExit(1)
+    opts["fallbacks"] = _parsed
 _pin = os.environ.get("MK_CERT_PIN", "")
 if _pin:
     opts["cert_pin"] = _pin

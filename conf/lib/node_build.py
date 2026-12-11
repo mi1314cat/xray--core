@@ -63,7 +63,16 @@ SECURITY_TRANSPORTS = {
 
 
 class NodeError(ValueError):
-    """规格不合法。消息直接面向用户, 不需要再包装。"""
+    """规格不合法。消息直接面向用户, 不需要再包装。
+
+    `field` 是**机器可读**的出错位置（如 "fallbacks[1].alpn" / "fallback_dest"），
+    没有就是 None。适配层（kctl）要拿它填信封的 data.field —— 否则调用方只能
+    从中文消息里正则猜字段名。
+    """
+
+    def __init__(self, msg, field=None):
+        super().__init__(msg)
+        self.field = field
 
 
 # flow=xtls-rprx-vision (XTLS) 只在**裸 TCP 直接承载**时成立。
@@ -197,6 +206,11 @@ def _stream_settings(transport, security, opts):
             tls["minVersion"] = str(opts["tls_min_version"])
         if opts.get("alpn"):
             tls["alpn"] = opts["alpn"]
+        # 回落按 alpn 分流时由 _fallbacks 推出来的候选列表（调用方没显式给才走这里）。
+        # 顺序照官方文档: 带 h2 就写 ["h2","http/1.1"]，否则只声明 http/1.1。
+        elif opts.get("_fallback_alpns"):
+            tls["alpn"] = (["h2", "http/1.1"]
+                           if "h2" in opts["_fallback_alpns"] else ["http/1.1"])
         # hysteria2 走 QUIC, ALPN 必须是 h3。不设的话内核不报配置错,
         # 但握手一定失败 —— 客户端 TCP 连上了却等不到 QUIC 回应。这种
         # "配置全对但连不上"最难查, 所以直接补上。
@@ -564,29 +578,255 @@ def _xhttp_download_settings(transport, security, opts):
 #   xver 是 PROXY protocol 版本: 0 = 不发 (普通网站要这个),
 #   1/2 = 发 v1/v2 (目标站要能解析 PROXY protocol 才行, 否则会把
 #   PROXY 头当成 HTTP 请求 → 400)。
-def _fallbacks(opts, security, protocol):
-    port = str(opts.get("fallback_port") or "").strip()
-    if not port:
-        return None
-    if security != "tls":
-        raise ValueError(
-            "回落 (fallbacks) 只在 TLS 入站上有意义。\n"
-            "  · REALITY 有自己的回落机制 (realitySettings.target), 不要两套混用;\n"
-            "  · 无加密入站连'是不是本协议'都判不了。"
-        )
-    if protocol not in ("vless", "trojan"):
-        raise ValueError(f"{protocol} 不支持 fallbacks (内核只对 VLESS/Trojan 实现了它)")
-    if not port.isdigit():
-        # 允许 "host:port", 但必须是合法形态
-        if ":" not in port:
-            raise ValueError(f"回落目标 {port!r} 既不是端口也不是 host:port")
+#
+# ★ 2026-12-12 (R2-3): 从"一条默认回落 + 纯端口"扩成**多条**, 每条可按
+#   name(SNI) / alpn / path 分流。形状与键名**钉死**在
+#   handoff/design-2026-12-12/R2-CONTRACT.md §3.2, 不许自创键名:
+#
+#       "fallbacks": [
+#         {"dest": 80},
+#         {"name": "example.com", "alpn": "h2", "path": "/vl",
+#          "dest": "127.0.0.1:10001", "xver": 1}
+#       ]
+#
+#   · 数组顺序**原样**写进配置 (契约 §3.2 的硬要求)。
+#     ★ 但别把它当"优先级": 内核是按 `map[name][alpn][path]` **三级精确匹配**的
+#       (官方文档: "It will match the most precise child element, regardless of
+#       the order of child elements"; 源码 proxy/vless/inbound/inbound.go 的 New()
+#       + Process())。RN 实测 (26.11.9): 顺序换一下, 命中结果完全一样;
+#       而"某组只有带 path 的条目、没有同组 path 为空的默认"会让该组其它请求
+#       直接 failed to find the default "path" config 被断开 —— 见
+#       _fb_warn_group_default()。
+#   · 老字段 `fallback_port` / `fallback_xver` 保留, 等价于
+#     [{"dest": <port>, "xver": <xver>}] 且**追加到数组末尾** (不覆盖已有的);
+#     两者同时给 = 数组 + 末尾追加。
+#   · 只在 **TLS** 入站上成立 (REALITY 有自己的 realitySettings.target, 两套
+#     不许混用); 内核也只对 VLESS/Trojan 实现了它 —— 两条都还是硬拦。
+#   · VLESS 的 decryption (ML-KEM 会话加密) 与 fallbacks 是内核级互斥:
+#     这里保持"警告 + 不写 fallbacks" (见 _settings), 绝不写出一个内核会拒绝
+#     整份 confdir 的组合。
+_FB_KEYS = ("dest", "name", "alpn", "path", "xver")
+# 内核对 alpn 的匹配值只有这两个 (匹配的是**协商结果**, 不是 inbound 的候选列表)。
+# 所以回落用了 alpn 时, 入站 TLS 也必须声明它 —— 这件事由 build() 自动完成
+# (见前面的 _fallback_alpns 推导), 不留给调用方踩坑。
+_FB_ALPN = ("h2", "http/1.1")
+# 内核窥探首包 HTTP 报文时只看前 55 字节 (fallback 不做完整 HTTP 解析):
+# 更长的 path 永远匹配不上, 而内核**一句错都不报** —— 属"配了不生效", 所以警告。
+_FB_PATH_PEEK = 55
+
+
+def _fb_dest_value(v, field):
+    """dest 归一化: 纯端口 → int (内核视为 127.0.0.1:<port>); 其余原样字符串。
+
+    契约 §3.2 允许四种形态: 纯端口 / host:port / /unix/path / @abstract。
+    """
+    whynot = (f"{field} 必须是端口 (如 80)、host:port (如 127.0.0.1:10001)、"
+              f"unix 路径 (/run/xray.sock) 或 abstract (@xray-fb)")
+    if v is None or isinstance(v, bool):
+        raise NodeError(whynot + f"; 得到 {v!r}", field=field)
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    if isinstance(v, int):
+        if not 1 <= v <= 65535:
+            raise NodeError(f"{field} 端口必须在 1-65535: {v}", field=field)
+        return v
+    if not isinstance(v, str):
+        raise NodeError(whynot + f"; 得到 {type(v).__name__}", field=field)
+    s = v.strip()
+    if not s:
+        raise NodeError(whynot + "; 得到空串", field=field)
+    if s.isdigit():
+        port = int(s)
+        if not 1 <= port <= 65535:
+            raise NodeError(f"{field} 端口必须在 1-65535: {port}", field=field)
+        return port
+    if s[0] in ("/", "@"):
+        if len(s) < 2:
+            raise NodeError(f"{field} 的 unix/abstract 目标不能只有前缀: {s!r}",
+                            field=field)
+        return s
+    host, sep, port = s.rpartition(":")
+    if not sep or not host or not port.isdigit():
+        raise NodeError(whynot + f"; 得到 {s!r}", field=field)
+    p = int(port)
+    if not 1 <= p <= 65535:
+        raise NodeError(f"{field} 端口必须在 1-65535: {p}", field=field)
+    return s
+
+
+def _fb_entry(ent, idx):
+    """校验并归一一条 fallback; 键的**输出顺序**照契约示例: name/alpn/path/dest/xver。"""
+    where = "fallbacks[%d]" % idx
+    if not isinstance(ent, dict):
+        raise NodeError(
+            f"{where} 必须是对象, 形如 {{\"dest\": 80}}; 得到 {type(ent).__name__}",
+            field=where)
+    unknown = [k for k in ent if k not in _FB_KEYS]
+    if unknown:
+        raise NodeError(
+            "%s 里有未知键: %s —— 只认 %s (键名钉死, 不要自创)"
+            % (where, ", ".join(str(k) for k in unknown), " / ".join(_FB_KEYS)),
+            field="%s.%s" % (where, unknown[0]))
+    if "dest" not in ent or ent.get("dest") in (None, ""):
+        raise NodeError(
+            f"{where} 缺少 dest —— 每条回落都必须给出转到哪里 "
+            f"(端口 / host:port / unix 路径 / @abstract)",
+            field=where + ".dest")
+    item = {}
+    name = ent.get("name")
+    if name is not None:
+        if not isinstance(name, str):
+            raise NodeError(f"{where}.name 必须是字符串 (TLS SNI 匹配), 得到 "
+                            f"{type(name).__name__}", field=where + ".name")
+        name = name.strip()
+        if any(c in name for c in " \t\r\n"):
+            raise NodeError(f"{where}.name 不能含空白: {name!r}",
+                            field=where + ".name")
+        if name:            # 空串 = 任意 SNI (契约: 空 = 任意), 不写进配置
+            item["name"] = name
+    alpn = ent.get("alpn")
+    if alpn is not None:
+        if not isinstance(alpn, str) or alpn not in _FB_ALPN:
+            raise NodeError(
+                f"{where}.alpn 只收 {' / '.join(_FB_ALPN)} (匹配的是 TLS 协商结果, "
+                f"不是 inbound 的候选列表); 得到 {alpn!r}。不需要按 ALPN 分流就"
+                f"**整条键不写**, 空串也算错。",
+                field=where + ".alpn")
+        item["alpn"] = alpn
+    path = ent.get("path")
+    if path is not None:
+        if not isinstance(path, str) or not path.startswith("/"):
+            raise NodeError(f"{where}.path 必须以 / 开头: {path!r}",
+                            field=where + ".path")
+        item["path"] = path
+        if len(path.encode("utf-8")) > _FB_PATH_PEEK:
+            print("[警告] %s.path 是 %d 字节, 超过内核窥探的 %d 字节 —— "
+                  "这条回落**不会命中** (fallback 不做完整 HTTP 解析), 但内核不报错。"
+                  % (where, len(path.encode("utf-8")), _FB_PATH_PEEK),
+                  file=sys.stderr)
+    item["dest"] = _fb_dest_value(ent["dest"], where + ".dest")
+    xver = ent.get("xver")
+    if xver is not None:
+        if isinstance(xver, bool):
+            raise NodeError(f"{where}.xver 只能是 0/1/2, 得到 {xver!r}",
+                            field=where + ".xver")
+        try:
+            xver = int(xver)
+        except (TypeError, ValueError):
+            raise NodeError(f"{where}.xver 只能是 0/1/2, 得到 {xver!r}",
+                            field=where + ".xver")
+        if xver not in (0, 1, 2):
+            raise NodeError(f"{where}.xver 只能是 0/1/2, 得到 {xver}",
+                            field=where + ".xver")
+        item["xver"] = xver
+    return item
+
+
+def _fb_legacy(opts, port):
+    """老字段 fallback_port / fallback_xver → 一条默认回落 (形状与旧版逐字节一致)。"""
+    if not port.isdigit() and ":" not in port:
+        raise NodeError(f"回落目标 {port!r} 既不是端口也不是 host:port",
+                        field="fallback_dest")
+    dest = _fb_dest_value(port, "fallback_dest")
     try:
         xver = int(opts.get("fallback_xver") or 0)
     except (TypeError, ValueError):
         xver = 0
     if xver not in (0, 1, 2):
-        raise ValueError(f"fallback xver 只能是 0/1/2, 得到 {xver}")
-    return [{"dest": int(port) if port.isdigit() else port, "xver": xver}]
+        raise NodeError(f"fallback xver 只能是 0/1/2, 得到 {xver}",
+                        field="fallback_xver")
+    return {"dest": dest, "xver": xver}
+
+
+def _fallbacks(opts, security, protocol):
+    """返回 settings.fallbacks 数组 (或 None)。
+
+    `opts["fallbacks"]` = 新形状 (数组，顺序原样落盘)；
+    `opts["fallback_port"]/["fallback_xver"]` = 老形状, 等价追加到数组**末尾**。
+    """
+    raw = opts.get("fallbacks")
+    port = str(opts.get("fallback_port") or "").strip()
+    if isinstance(raw, str):
+        # 便利入口: 调用方把 JSON 文本直接塞进来的情况 (kctl 的 --params 也可能
+        # 收到字符串形式的 json 字段, 见契约 §4.1)。解析失败要指名, 不要静默。
+        txt = raw.strip()
+        if not txt:
+            raw = []
+        else:
+            try:
+                raw = json.loads(txt)
+            except Exception as e:
+                raise NodeError(f"fallbacks 不是合法 JSON: {e}", field="fallbacks")
+    if raw is None:
+        raw = []
+    if not isinstance(raw, (list, tuple)):
+        raise NodeError(
+            "fallbacks 必须是**数组**, 形如 [{\"dest\": 80}, "
+            "{\"name\": \"example.com\", \"dest\": 8080}]; 得到 %s"
+            % type(raw).__name__, field="fallbacks")
+    if not raw and not port:
+        return None
+    # ① 硬拦: 只在 TLS 入站上有意义
+    if security != "tls":
+        raise NodeError(
+            "回落 (fallbacks) 只在 TLS 入站上有意义。\n"
+            "  · REALITY 有自己的回落机制 (realitySettings.target), 不要两套混用;\n"
+            "  · 无加密入站连'是不是本协议'都判不了。",
+            field="fallbacks")
+    # ② 硬拦: 内核只对 VLESS/Trojan 实现了 fallbacks
+    if protocol not in ("vless", "trojan"):
+        raise NodeError(
+            f"{protocol} 不支持 fallbacks (内核只对 VLESS/Trojan 实现了它)",
+            field="fallbacks")
+    out = [_fb_entry(ent, i) for i, ent in enumerate(raw)]
+    if port:
+        out.append(_fb_legacy(opts, port))
+    _fb_warn_group_default(out)
+    return out or None
+
+
+def _fb_warn_group_default(items):
+    """内核实测语义 (RN, xray 26.11.9)：**按组匹配, 不是按数组顺序**。
+
+    内核把 fallbacks 建成 `map[name][alpn][path]`，并按 "most precise" 挑一条
+    （proxy/vless/inbound/inbound.go 的 New() 里的三段继承 + Process() 里的
+    name → alpn → path 逐级回退）。这带来一条**文档没写清**的坑：
+
+        某个 (name, alpn) 组里只要有一条带了 path，就必须**再有一条 path 为空**
+        的同组回落当"组默认"；否则该组里其它 path 的请求会直接
+        `failed to find the default "path" config` 被断开（实测复现，
+        RN 上 curl 拿 000，debug 日志就是这句）。
+
+    全局默认（name/alpn/path 全空）只继承到 (name="", alpn="") 这一组，
+    **不会**补进 (name="example.com", alpn="http/1.1") 这种具体组。
+    所以这里静态查一遍并告警 —— 这种"配置能过 -test、请求进来直接断"的
+    半残状态正是本项目最难查的一类。
+    """
+    groups = {}
+    for idx, ent in enumerate(items):
+        groups.setdefault((ent.get("name", ""), ent.get("alpn", "")), []).append(
+            (idx, ent.get("path", "")))
+    for (name, alpn), rows in groups.items():
+        if not any(p for _, p in rows):
+            continue
+        if any(not p for _, p in rows):
+            continue
+        paths = ", ".join("fallbacks[%d]" % i for i, p in rows if p)
+        # 建议补法必须**可照做**：dest 取同组第一条的 dest，直接抄进 fallbacks 即可。
+        sug = {"dest": items[rows[0][0]].get("dest")}
+        if name:
+            sug = {"name": name, **sug}
+        if alpn:
+            sug = {**sug, "alpn": alpn}
+        print("[警告] 回落分组 (name=%r, alpn=%r) 里有带 path 的条目（%s），"
+              "却没有同组 path 为空的默认回落。\n"
+              "        内核是按 (name, alpn, path) 三级精确匹配的（不是按数组顺序），"
+              "该组其它 path 的请求会被直接断开：\n"
+              "        failed to find the default \"path\" config\n"
+              "        修法: 同组再补一条不带 path 的回落，例如 %s "
+              "（dest 换成你真正想落的地方）。"
+              % (name, alpn, paths, json.dumps(sug, ensure_ascii=False)),
+              file=sys.stderr)
 
 
 def _settings(protocol, opts):
@@ -611,12 +851,19 @@ def _settings(protocol, opts):
         #   (预置⑤ mlkem + 回落), 结果是整个 confdir 起不来 —— 整机节点全灭。
         #   这里按"互斥"落: 有 decryption 就不发 fallbacks, 并把被丢掉的那一半
         #   明说 (静默丢弃就是本项目最难查的那类缺陷)。
+        #
+        #   ★ R2-3 契约 §3.2 要求这条**不只**出现在 stderr: `create` 的调用方
+        #     (kctl) 必须把同样的说明写进回执 `data.warnings`。生成器这边保持
+        #     "警告 + 不写 fallbacks"（不抛错 —— 拒绝整条 create 会让调用方连
+        #     节点都建不出来, 而这条互斥只需要"不写回落"）。
         fb = _fallbacks(opts, opts.get("_security") or "none", "vless")
         if fb:
             if out["decryption"] != "none":
-                print("[警告] VLESS 会话加密 (decryption) 与回落 (fallbacks) 互斥 —— 已不写 fallbacks。\n"
+                print("[警告] VLESS 会话加密 (decryption) 与回落 (fallbacks) 互斥 —— 已不写 fallbacks"
+                      "（本次请求了 %d 条）。\n"
                       "        内核原文: VLESS settings: \"fallbacks\" can not be used together with \"decryption\"\n"
-                      "        要回落就把会话加密关掉 (预置里选不带 ML-KEM 的档), 两者只能取一个。",
+                      "        要回落就把会话加密关掉 (预置里选不带 ML-KEM 的档), 两者只能取一个。"
+                      % len(fb),
                       file=sys.stderr)
             else:
                 out["fallbacks"] = fb
@@ -697,6 +944,17 @@ def build(protocol, transport, security, opts=None):
     for key, label in REQUIRED[protocol]:
         if not opts.get(key):
             raise NodeError(f"{protocol} 需要{label} (opts['{key}'])")
+    # ★ 回落只对 VLESS/Trojan 成立（内核只对这两种实现了 fallbacks）。这条必须
+    #   放在这里而不是各 _settings 分支里：别的协议（vmess/hysteria2/ss/…）的
+    #   settings 根本不调 _fallbacks()，给了 fallbacks 会被**静默忽略** ——
+    #   那正是"回执说有、配置里没有"的假成功。宁可当场报错。
+    if protocol not in ("vless", "trojan") and \
+            (opts.get("fallbacks") not in (None, "", [], ()) or
+             str(opts.get("fallback_port") or "").strip()):
+        raise NodeError(
+            f"{protocol} 不支持 fallbacks (内核只对 VLESS/Trojan 实现了它); "
+            f"给了也不会生效，所以这里直接拒绝。",
+            field="fallbacks")
     if security == "reality":
         _check_reality(opts)
     if protocol == "shadowsocks":
@@ -705,13 +963,28 @@ def build(protocol, transport, security, opts=None):
     # settings 里要判"回落能不能用" (只 TLS 上有意义), 所以把 security 也带进去
     _opts = dict(opts)
     _opts["_security"] = security
+    _settings_out = _settings(protocol, _opts)
+    # ★ 回落里用了 alpn，就必须让**入站 TLS 也声明**这些 alpn —— 内核匹配的是
+    #   **协商结果**，官方文档原文: "When this item has child elements, Inbound
+    #   TLS must set \"alpn\":[\"http/1.1\"]"；带 h2 时要 ["h2","http/1.1"]。
+    #   实测 (RN, 26.11.9)：入站不写 alpn 时协商出 h2，alpn=http/1.1 的那条回落
+    #   永远命不中；反过来只写 ["h2"] 又会让 http/1.1 客户端没有 ALPN。
+    #   这里只在调用方**没有显式给** alpn 时补（显式给的优先，绝不覆盖）。
+    _fb_alpns = []
+    for _e in (_settings_out.get("fallbacks") or []):
+        _a = _e.get("alpn")
+        if _a and _a not in _fb_alpns:
+            _fb_alpns.append(_a)
+    _so = dict(opts)
+    if _fb_alpns and not _so.get("alpn"):
+        _so["_fallback_alpns"] = _fb_alpns
     inbound = {
         "listen": opts["listen"],
         "port": int(opts["port"]),
         # hysteria2 是协议族名, 内核侧的 inbound id 是 "hysteria" + version=2
         "protocol": ("hysteria" if protocol == "hysteria2" else protocol),
-        "settings": _settings(protocol, _opts),
-        "streamSettings": _stream_settings(transport, security, opts),
+        "settings": _settings_out,
+        "streamSettings": _stream_settings(transport, security, _so),
     }
     if opts.get("tag"):
         inbound["tag"] = opts["tag"]

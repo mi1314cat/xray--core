@@ -436,3 +436,76 @@ bash /root/catmi/xray/kctl.sh server node remove --name x-vless01-REALITY --json
 - 顺序很重要：先让静态服务在 18080 上跑起来再建节点 —— `mknode` 的回落守卫在
   "目标端口没人听"时会**静默丢弃**回落（退出码仍是 0），kctl 会复核片段里有没有
   `"fallbacks"` 并如实报错，但最好的做法是根本别让它发生。
+
+### 12.5 多路回落 `fallbacks`（R2-3，契约 §3.2/§3.3）
+
+一条默认回落不够用了：想让**同一个 443** 同时跑「代理 + ws + 网页」，就得按
+`name`(SNI) / `alpn` / `path` 分流。本轮把生成器、kctl、schema 一起扩成数组，
+**键名钉死，不自创**：
+
+```json
+"fallbacks": [
+  {"name": "example.com", "alpn": "h2", "path": "/vl",
+   "dest": "127.0.0.1:10001", "xver": 1},
+  {"path": "/ws", "dest": "127.0.0.1:10002"},
+  {"dest": 18080}
+]
+```
+
+| 键 | 必填 | 规则 |
+|---|---|---|
+| `dest` | ✅ | 纯端口（整数/数字串，等价 `127.0.0.1:<port>`）/ `host:port` / `/unix/path` / `@abstract`；**主机部分必须本机**（12.1 的硬闸，数组里每条都判） |
+| `name` | ❌ | TLS SNI 匹配；空 = 任意 |
+| `alpn` | ❌ | 只收 `h2` / `http/1.1`（匹配**协商结果**；空串也算错，不要就整条键不写） |
+| `path` | ❌ | 必须以 `/` 开头；内核只窥探首包前 **55 字节**，更长的 path 永远匹配不上（生成器会警告） |
+| `xver` | ❌ | `0/1/2`，缺省 0 |
+
+- **数组顺序原样写进 `settings.fallbacks`**（契约要求）。★ 但**别把它当优先级**：
+  xray 是按 `map[name][alpn][path]` **三级精确匹配**的（官方文档："It will match the
+  most precise child element, regardless of the order of child elements"；源码
+  `proxy/vless/inbound/inbound.go` 的 `New()`/`Process()`）。RN 实测（26.11.9）：把条目
+  换个顺序，命中结果完全一样；而某个 `(name, alpn)` 组里**只有带 path 的条目、没有同组
+  `path` 为空的默认回落**时，该组其它请求会被内核直接断开
+  （`failed to find the default "path" config`）—— 这种配置我们会在 `create` 回执里告警
+  （`data.warnings[{field:"fallbacks",reason:"no_group_default"}]`），生成器同时打 stderr。
+  所以：要给某个 `(name, alpn)` 组按 path 分流，**同组一定要再补一条不带 path 的默认回落**；
+  全局默认（`name/alpn/path` 全空）只继承到 `(name="", alpn="")` 组。
+- **老字段兼容**：`fallback_dest` 保留，等价于 `{"dest": <port>, "xver": 0}`
+  追加到数组**末尾**（不覆盖）。两者同时给 = 数组 + 末尾追加，顺序原样保留；
+  回执 `data.fallbacks_source` = `fallbacks` / `fallback_dest` /
+  `fallbacks+fallback_dest` 说明来源。
+- **硬拦（没有放宽）**：
+  - `security != tls`（含 REALITY）→ `INVALID_ARGUMENT(2)`，`data.field=fallbacks`，
+    `data.reason=security_not_tls`；
+  - 协议 ∉ {vless, trojan} → `INVALID_ARGUMENT(2)`，`data.reason=protocol_not_supported`；
+  - `--tier nginx`（Xray 入站退化成明文）→ `INVALID_ARGUMENT(2)`，`data.reason=tier_nginx`；
+  - 数组里任一条不合法 → `INVALID_ARGUMENT(2)` + `data.field=fallbacks[i].<键>`
+    （`alpn=quic`、`path` 不以 `/` 开头、缺 `dest`、未知键、远端 `dest` 都在此列）。
+- **与 ML-KEM 互斥**：VLESS `decryption` 与 `fallbacks` 在内核里是硬互斥
+  （`VLESS settings: "fallbacks" can not be used together with "decryption"`）。
+  这时**不是** `exit 2`，而是按契约"警告 + 不写 fallbacks"：片段里没有
+  `fallbacks`，回执带
+
+  ```json
+  "fallbacks": {"source": "...", "requested": 2, "applied": 0,
+                "entries": [], "dropped": "decryption_conflict"},
+  "warnings": [{"field": "fallbacks", "reason": "decryption_conflict",
+                "requested": 2, "applied": 0, "message": "…人话…"}]
+  ```
+
+  这样"降级"进得了回执，不用去翻 stderr。
+- **回执里的值都来自落盘片段**，不是"想要值"：`data.fallbacks.entries` 是 kctl
+  从 `conf/<tag>.json` 里读回来并与请求**逐条对拍**的结果，不一致就
+  `INVALID_ARGUMENT(2)` + `data.field=fallbacks`（老通道是 `fallback_dest`）。
+  老键 `data.fallback`（单条语义）保留，`dest` 仍是字符串。
+- **与 `alpn` 的硬前提**：回落里用了 `alpn` 时，节点 `tlsSettings.alpn` 必须声明它
+  （带 `h2` → `["h2","http/1.1"]`，否则 `["http/1.1"]`；官方文档原文："When this item has
+  child elements, Inbound TLS must set `alpn:["http/1.1"]`"）。生成器现在会在调用方
+  **没有显式给** `alpn` 时自动补上，否则协商结果不可控（RN 实测：不声明时协商出 h2，
+  `alpn=http/1.1` 那条永远命不中）。
+- **通道**：`MK_FALLBACKS`（JSON 数组文本）→ `conf/mknode.sh` 的 python 桥 →
+  `conf/lib/deploy.py` → `node_build._fallbacks()`。老通道仍是
+  `MK_FALLBACK_PORT`。两者的校验/归一化只有生成器一份。
+
+自测：`bash tools/check_fallback_local.sh`（不联网：真生成器 + 临时安装根 +
+本机 `xray run -test`，覆盖 3 条合法数组与 6 类非法/互斥用例）。

@@ -369,26 +369,43 @@ print(json.dumps({
                                    "merge": "shorthand_wins", "meta_merged": True,
                                    "unknown_field": "INVALID_ARGUMENT(2)+data.field",
                                    "receipt": ["used_defaults", "effective"],
-                                   # 回落 (fallbacks)：内核早就有（node_build._fallbacks），
-                                   # 这里只把非交互入口接出来。通道是环境变量，不是 argv。
+                                   # 回落 (fallbacks)：内核侧在 node_build._fallbacks()，
+                                   # 这里把非交互入口接出来（R2-3：从单条扩到多路）。
+                                   # 通道是环境变量，不是 argv（mknode 的 argv 前端没有 --fallback*）。
                                    "fallback": {
-                                       "fields": ["fallback_dest", "fallback_name",
-                                                  "fallback_alpn", "fallback_path"],
-                                       "wired": ["fallback_dest"],
+                                       "fields": ["fallbacks", "fallback_dest",
+                                                  "fallback_name", "fallback_alpn",
+                                                  "fallback_path"],
+                                       "wired": ["fallbacks", "fallback_dest"],
                                        "not_wired": ["fallback_name", "fallback_alpn",
                                                      "fallback_path"],
-                                       "channel": "MK_FALLBACK_PORT（conf/mknode.sh 没有 --fallback* argv）",
+                                       "not_wired_reason": "单条回落的 name/alpn/path 分流已由 "
+                                                           "fallbacks 数组每条自己的键表达",
+                                       "entry_keys": ["dest", "name", "alpn", "path", "xver"],
+                                       "alpn_values": ["h2", "http/1.1"],
+                                       "dest_forms": ["port", "host:port", "/unix/path",
+                                                      "@abstract"],
+                                       "order": "数组顺序**原样**写入 settings.fallbacks；"
+                                                "★ 内核按 (name,alpn,path) 三级精确匹配，不是按顺序"
+                                                "（官方文档 match the most precise child element, "
+                                                "regardless of the order；RN 实测见 docs §12.5）",
+                                       "channel": "MK_FALLBACKS（JSON 数组）/ MK_FALLBACK_PORT（老字段，等价末尾追加）",
                                        "protocols": ["vless", "trojan"],
                                        "mutual_exclusions": ["security=tls",
                                                              "tier=cdn（nginx 档 Xray 不终结 TLS）",
                                                              "无 ML-KEM decryption"],
-                                       "violation": "INVALID_ARGUMENT(2)+data.field=fallback_dest",
-                                       # 目标只能是本机：纯端口 / 127.0.0.0-8 / ::1 / 本机网卡 IP。
-                                       # 远程域名或公网 IP → INVALID_ARGUMENT(2)，否则这台
-                                       # 机器就成了别人的免费中转（用户明确要求制止）。
+                                       # 前两条是硬拦（exit 2）；第三条按契约 §3.2 落成
+                                       # "警告 + 不写 fallbacks + 回执 data.warnings"。
+                                       "violation": "INVALID_ARGUMENT(2)+data.field=fallbacks（老通道 data.field=fallback_dest）",
+                                       "decryption_conflict": "不写 fallbacks；data.warnings[] + "
+                                                              "data.fallbacks.applied=0 + dropped=decryption_conflict",
+                                       # 目标只能是本机：纯端口 / 127.0.0.0-8 / ::1 / 本机网卡 IP
+                                       # / unix 路径。远程域名或公网 IP → INVALID_ARGUMENT(2)，
+                                       # 否则这台机器就成了别人的免费中转（用户明确要求制止）。
                                        "dest_scope": "local-only",
-                                       "dest_reject": "domain/public-ip -> INVALID_ARGUMENT(2)+data.field=fallback_dest",
-                                       "receipt": "data.fallback（生效值 dest/xver + applied）"}}
+                                       "dest_reject": "domain/public-ip -> INVALID_ARGUMENT(2)+data.field=fallbacks[i].dest",
+                                       "receipt": "data.fallbacks{source,requested,applied,entries,dropped} + "
+                                                  "data.fallbacks_source + data.warnings（老键 data.fallback 保留）"}}
                                   if b(cok) else
                                   {"supported": False,
                                    "reason": "缺少 conf/mknode.sh 或其 argv 前端 / conf/lib/{preset.sh,ports.sh}"}),
@@ -1947,6 +1964,34 @@ EOS
 
 # 取预置的第 N 行 → "transport<TAB>security<TAB>enh"（第 2/3/6 列）。
 #
+# ---- 回落的数组归一（kctl 侧只做**形状搬运**，不重写生成逻辑） --------------
+#
+# 契约 R2-3 §3.2：数组顺序**原样**写进配置（注意内核是按 (name,alpn,path) 精确
+# 匹配、不是按顺序 —— 见 docs/PCC-INTEGRATION.md §12.5）；老字段 fallback_dest /
+# fallback_xver **等价追加到数组末尾**（不覆盖）。
+#
+# 为什么在 kctl 侧也做一次"追加"而不是把两个环境变量都丢给生成器：
+#   MK_FALLBACK_PORT 在 mknode 里要过那道"目标端口没人听就再确认一次"的守卫，
+#   非交互下那个 read 直接 EOF → 回落被**静默丢弃**（退出码仍是 0）。数组通道
+#   不想要这种行为，所以老字段在这一侧就并进数组，只发 MK_FALLBACKS 一个变量。
+#   ★ 归一后的形状与 conf/lib/node_build.py:_fb_legacy() 逐字节一致
+#     （{"dest": 端口int 或 字符串, "xver": 0}），不会出现"回执与配置不同"。
+_kctl_fb_merge() { # <数组JSON> <老字段dest 或空> <老字段xver>
+  python3 -c '
+import json, sys
+arr = json.loads(sys.argv[1] or "[]")
+if not isinstance(arr, list):
+    sys.exit(2)
+d = (sys.argv[2] or "").strip()
+if d:
+    try:
+        x = int(sys.argv[3] or 0)
+    except (TypeError, ValueError):
+        x = 0
+    arr.append({"dest": int(d) if d.isdigit() else d, "xver": x})
+print(json.dumps(arr, ensure_ascii=False, separators=(",", ":")))' "$1" "${2:-}" "${3:-0}"
+}
+
 # ★ 为什么需要它: 「回落能不能用」取决于**预置派生出来的 security**（TLS-only），
 #   而 security 是只读派生字段、不接受调用方直传 —— 所以 create 必须在调
 #   mknode **之前**把预置行切出来自己判，等到内核报错就已经晚了一步。
@@ -2199,26 +2244,35 @@ fld("key", "私钥文件", "path", default="", group="cert", advanced=True, secr
 #   静默丢弃（本项目最难查的缺陷就是"回执说有、配置里没有"）。
 if proto in ("vless", "trojan"):
     _fb_show = {"security": ["tls"]}
-    fld("fallback_dest", "回落目标", "text", default="", group="security",
+    # ★ 契约 R2-3 §3.3 的原文：多路回落是 type:"json" 的**数组字段**。
+    #   type:"json" 是本轮新增的字段类型（PCC 侧同步支持），形状/键名钉死在
+    #   §3.2，不自创：dest / name / alpn / path / xver。
+    fld("fallbacks", "回落 (fallbacks)", "json", default=None,
+        group="advanced", advanced=True, required=False,
+        help="按 name/alpn/path 分流的回落数组；最后一条通常是不带匹配条件的"
+             "默认回落。只在 TLS 入站、且 VLESS 未开会话加密时生效。")
+    fld("fallback_dest", "回落目标（单条 · 老字段）", "text", default="", group="security",
         show_if=_fb_show, advanced=True, wired=True,
         help="非代理流量回落到哪：**只收本机端口** —— 纯端口 8080（等价 127.0.0.1:8080）、"
              "127.0.0.1:8080、[::1]:8080 或本机网卡地址；留空 = 不回落。"
              "★ **域名与公网 IP 一律拒绝**：dest 指向远端真站会让这台机器变成别人的免费中转。"
              "「静态目录」不需要 nginx —— PCC 内置静态服务把它跑在本机端口上（默认 127.0.0.1:18080）。"
              "★ 只对 VLESS/Trojan + TLS 入站有效，且与 ML-KEM 会话加密互斥；"
-             "REALITY 用它的 target(--dest)（那是**外部真域名**，与本字段相反），两套别混用。")
-    fld("fallback_name", "回落 SNI 名", "text", default="", group="security",
+             "REALITY 用它的 target(--dest)（那是**外部真域名**，与本字段相反），两套别混用。"
+             "★ 它等价于 fallbacks 数组**末尾**的一条 {\"dest\": <端口>, \"xver\": 0}；"
+             "要按 SNI/ALPN/path 分流请用 fallbacks。")
+    fld("fallback_name", "回落 SNI 名（已弃用）", "text", default="", group="security",
         show_if=_fb_show, wired=False,
-        help="按 SNI 名/通配回落（可选）。★ 暂未接入生成器：_fallbacks() 只发一条"
-             "默认回落 (dest/xver)，填非空值 create 会拒绝 —— 宁可报错也不假装写进了片段。")
-    fld("fallback_alpn", "回落 ALPN", "enum", default="", group="security",
+        help="★ 不要再填：单条回落的 SNI 分流已由 fallbacks 数组每条自己的 "
+             "name 键表达。填非空值 create 直接拒绝（不静默丢弃）。")
+    fld("fallback_alpn", "回落 ALPN（已弃用）", "enum", default="", group="security",
         show_if=_fb_show, wired=False, values=["", "h2", "http/1.1"],
-        help="按协商出的 ALPN 回落（可选）。★ 暂未接入生成器（原因同上），"
-             "填非空值会被拒绝。")
-    fld("fallback_path", "回落 HTTP 路径", "path", default="", group="security",
+        help="★ 不要再填：ALPN 分流已由 fallbacks 数组的 alpn 键表达"
+             "（只收 h2 / http/1.1）。填非空值会被拒绝。")
+    fld("fallback_path", "回落 HTTP 路径（已弃用）", "path", default="", group="security",
         show_if=_fb_show, wired=False,
-        help="按首包 HTTP 路径回落（可选，内核只看 ≤55 字节，不支持 h2c）。"
-             "★ 暂未接入生成器（原因同上），填非空值会被拒绝。")
+        help="★ 不要再填：路径分流已由 fallbacks 数组的 path 键表达"
+             "（必须以 / 开头，内核只看首包 ≤55 字节，不支持 h2c）。填非空值会被拒绝。")
 
 # ---- 凭据（按协议出现） --------------------------------------------------
 if proto in ("vless", "vmess"):
@@ -2328,13 +2382,21 @@ data = {
             "xray 允许空串（hex 解码成全零 sid，仍校验 REALITY 公钥），"
             "但空 sid 只适用于单用户/单客户端 —— 多用户区分要用非空 8 位十六进制。"
             "创建回执的 data.short_id 会如实回显，为空时 data.notes 里带这条限制。",
-            "★ 回落 (fallbacks) 只有 vless/trojan 有（schema 别的协议里干脆没有这四格）。"
-            "fallback_dest 走的是 mknode 的 MK_FALLBACK_PORT（它的 argv 前端没有 --fallback*），"
-            "生效值写在回执 data.fallback；不满足 TLS-only / VLESS·Trojan-only / 与 ML-KEM 互斥"
-            "任一条 → INVALID_ARGUMENT(2)，data.field=fallback_dest。",
-            "fallback_name / fallback_alpn / fallback_path 当前 wired=false：生成器 "
-            "conf/lib/node_build.py:_fallbacks() 只发一条默认回落 (dest/xver)。"
-            "填非空值 create 直接拒绝（不静默丢弃），要放开得先扩生成器。",
+            "★ 回落 (fallbacks) 只有 vless/trojan 有（schema 别的协议里干脆没有这几个键）。"
+            "fallbacks 是**数组**（type=json）：每条 {dest,name,alpn,path,xver}，"
+            "数组顺序原样写进 settings.fallbacks（★ 内核按 (name,alpn,path) 精确匹配，"
+            "不是按顺序）；dest 只收本机"
+            "（纯端口 / host:port / unix 路径 / @abstract），name=SNI、alpn 只收 h2|http/1.1、"
+            "path 必须以 / 开头。通道是 MK_FALLBACKS（环境变量，mknode 的 argv 前端没有 --fallback*）。",
+            "fallback_dest 是**老的单条回落**，等价于 fallbacks 数组末尾追加一条 "
+            "{dest,xver}（不覆盖）；两者同时给 = 数组 + 末尾追加，回执 data.fallbacks_source "
+            "说明来源。不满足 TLS-only / VLESS·Trojan-only → INVALID_ARGUMENT(2)，"
+            "data.field=fallbacks（老通道是 fallback_dest）。",
+            "★ 与 ML-KEM decryption 的内核级互斥**不**是 exit 2：按契约 R2-3 §3.2 落成"
+            "「不写 fallbacks + 回执 data.warnings + data.fallbacks.applied=0」，"
+            "不许只在 stderr 里悄悄降级。",
+            "fallback_name / fallback_alpn / fallback_path 已弃用（wired=false）："
+            "分流请写 fallbacks 数组里每条自己的键，填非空值 create 直接拒绝（不静默丢弃）。",
         ],
         # 机器可读的两条口径（UI/PCC 不用再解析中文 notes）
         "share_host_policy": {
@@ -2373,7 +2435,7 @@ PY
 cmd_server_node_create() {
   local proto="" port="" domain="" cert="" key="" tag="" preset="" tier=""
   local dest="" xhttp_mode="" ech="" no_reload=0
-  local fb_dest="" fb_name="" fb_alpn="" fb_path=""
+  local fb_dest="" fb_name="" fb_alpn="" fb_path="" fb_arr="" fb_xver=""
   local params="" params_mode=0
   local _f="" _k="" _v="" _r="" _b="" _a="" _i=0
   local timeout="${KCTL_CREATE_TIMEOUT:-180}"
@@ -2416,10 +2478,11 @@ cmd_server_node_create() {
   local supplied="" overridden="" masked="{}" efftsv=""
   if (( params_mode )); then
     local pout
-    pout="$(python3 - "$proto" "$port" "$domain" "$cert" \
+    pout="$(KCTL_LOCAL_ADDRS="$(_kctl_local_addrs | paste -sd, -)" \
+             python3 - "$proto" "$port" "$domain" "$cert" \
              "$key" "$tag" "$preset" "$tier" "$dest" "$xhttp_mode" "$ech" \
              "$fb_dest" "$params" <<'PY'
-import json, sys
+import json, os, re, sys
 
 # 简写旗标（显式给了才参与覆盖；空串 = 没给）
 sh = {"proto": sys.argv[1], "port": sys.argv[2], "domain": sys.argv[3],
@@ -2444,6 +2507,12 @@ FLAGS = {"proto": "--proto", "preset": "--preset", "port": "--port",
 #   所以这四个键走 FB 行单独送回 bash：dest 变成环境变量，其余三个由
 #   bash 侧拒绝（生成器只发一条默认回落，见 schema 里的 wired=false）。
 FBKEYS = ("fallback_dest", "fallback_name", "fallback_alpn", "fallback_path")
+# ★ 契约 R2-3 §3.2 的**唯一**数组入口（schema 里 type=json 的那个字段）。
+#   键名钉死: dest / name / alpn / path / xver —— 不自创、不多收。
+ARRAYKEYS = ("fallbacks",)
+FB_ENTRY_KEYS = ("dest", "name", "alpn", "path", "xver")
+FB_ALPN = ("h2", "http/1.1")
+_LOCAL = set(x for x in (os.environ.get("KCTL_LOCAL_ADDRS") or "").split(",") if x)
 DERIVED = ("transport", "security", "flow", "enh")
 # 回执里**回显值**的字段（其余只报字段名）。凭据与外层路径一律不回显。
 ECHO = ("proto", "preset", "port", "tier", "tag", "domain", "dest",
@@ -2461,6 +2530,126 @@ def die(field, msg):
     raise SystemExit(0)
 
 
+def _is_local_host(host):
+    """dest 的主机部分**必须**是本机（2026-12-10 用户硬要求，本轮不放宽）。
+
+    指向远端真站 = 这台机器变成别人的免费中转。
+    """
+    h = (host or "").strip().lower()
+    if not h:
+        return False
+    if h in _LOCAL or h in ("localhost", "::1"):
+        return True
+    if re.match(r"^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$", h):
+        return True
+    return False
+
+
+def _fb_dest(v, where):
+    """dest 归一: 纯端口 → int（内核视为 127.0.0.1:<port>）; 其余原样字符串。"""
+    if v is None or isinstance(v, bool):
+        die(where, "必须是端口 (如 80)、host:port (如 127.0.0.1:10001)、"
+                   "unix 路径 (/run/xray.sock) 或 abstract (@xray-fb); 得到 %r" % (v,))
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    if isinstance(v, int):
+        if not 1 <= v <= 65535:
+            die(where, "端口必须在 1-65535: %d" % v)
+        return v
+    if not isinstance(v, str):
+        die(where, "必须是字符串或整数端口; 得到 %s" % type(v).__name__)
+    t = v.strip()
+    if not t:
+        die(where, "不能是空串")
+    if t.isdigit():
+        p = int(t)
+        if not 1 <= p <= 65535:
+            die(where, "端口必须在 1-65535: %d" % p)
+        return p
+    if t[0] in ("/", "@"):
+        if len(t) < 2:
+            die(where, "unix/abstract 目标不能只有前缀: %r" % t)
+        return t
+    host, sep, port = t.rpartition(":")
+    if not sep or not host or not port.isdigit():
+        die(where, "既不是端口, 也不是 host:port / unix 路径 / @abstract: %r" % t)
+    p = int(port)
+    if not 1 <= p <= 65535:
+        die(where, "端口必须在 1-65535: %d" % p)
+    if not _is_local_host(host.strip("[]")):
+        die(where, "回落目标 %s 指向的不是本机 —— 只能落到本机端口 (纯端口/127.0.0.1/::1/"
+                   "本机网卡地址/unix 路径)。指向远端真站会让这台机器变成别人的免费中转。" % t)
+    return t
+
+
+def _norm_fallbacks(v):
+    """按契约 §3.2 校验/归一 fallbacks 数组; 键序照契约示例: name/alpn/path/dest/xver。
+
+    ★ v 可以是数组, 也可以是**合法 JSON 的字符串**（契约 §4.1：PCC 的 json 类型
+      允许 dict/list/str, 字符串要能 json.loads）。
+    """
+    if isinstance(v, str):
+        t = v.strip()
+        if not t:
+            return []
+        try:
+            v = json.loads(t)
+        except Exception as e:
+            die("fallbacks", "fallbacks 是字符串但不是合法 JSON: %s" % e)
+    if not isinstance(v, list):
+        die("fallbacks", 'fallbacks 必须是数组, 形如 [{"dest": 80}, '
+                         '{"name": "example.com", "dest": 8080}]; 得到 %s'
+                         % type(v).__name__)
+    out = []
+    for i, ent in enumerate(v):
+        w = "fallbacks[%d]" % i
+        if not isinstance(ent, dict):
+            die(w, '必须是对象, 形如 {"dest": 80}; 得到 %s' % type(ent).__name__)
+        unk = [k for k in ent if k not in FB_ENTRY_KEYS]
+        if unk:
+            die(w + "." + unk[0], "%s 里有未知键: %s —— 只认 %s (键名钉死, 不要自创)"
+                % (w, ", ".join(unk), " / ".join(FB_ENTRY_KEYS)))
+        if "dest" not in ent or ent.get("dest") in (None, ""):
+            die(w + ".dest", '%s 缺少 dest —— 每条回落都要说清转到哪里' % w)
+        item = {}
+        name = ent.get("name")
+        if name is not None:
+            if not isinstance(name, str):
+                die(w + ".name", "name 必须是字符串 (TLS SNI 匹配); 得到 %s"
+                    % type(name).__name__)
+            name = name.strip()
+            if any(c in name for c in " \t\r\n"):
+                die(w + ".name", "不能含空白: %r" % name)
+            if name:            # 空串 = 任意 SNI（契约: 空 = 任意），不写进配置
+                item["name"] = name
+        alpn = ent.get("alpn")
+        if alpn is not None:
+            if not isinstance(alpn, str) or alpn not in FB_ALPN:
+                die(w + ".alpn", "只收 %s（匹配的是 TLS 协商结果）; 得到 %r。"
+                                 "不需要按 ALPN 分流就**整条键不写**, 空串也算错。"
+                    % (" / ".join(FB_ALPN), alpn))
+            item["alpn"] = alpn
+        path = ent.get("path")
+        if path is not None:
+            if not isinstance(path, str) or not path.startswith("/"):
+                die(w + ".path", "必须以 / 开头: %r" % (path,))
+            item["path"] = path
+        item["dest"] = _fb_dest(ent["dest"], w + ".dest")
+        xver = ent.get("xver")
+        if xver is not None:
+            if isinstance(xver, bool):
+                die(w + ".xver", "只能是 0/1/2; 得到 %r" % (xver,))
+            try:
+                xver = int(xver)
+            except (TypeError, ValueError):
+                die(w + ".xver", "只能是 0/1/2; 得到 %r" % (xver,))
+            if xver not in (0, 1, 2):
+                die(w + ".xver", "只能是 0/1/2; 得到 %d" % xver)
+            item["xver"] = xver
+        out.append(item)
+    return out
+
+
 raw = sys.argv[13].strip()      # 数据走 argv: stdin 已被 heredoc 程序占用
 if not raw:
     die("params", "--params 是空的")
@@ -2475,8 +2664,9 @@ if not isinstance(d, dict):
 for k in d:
     if k in DERIVED:
         die(k, "%s 由预置派生（只读），不接受自定义; 请改 preset（预置层才拦得住非法组合）" % k)
-    if k not in FLAGS and k not in FBKEYS:
-        die(k, "未知字段: %s（可用: %s）" % (k, ", ".join(list(FLAGS) + list(FBKEYS))))
+    if k not in FLAGS and k not in FBKEYS and k not in ARRAYKEYS:
+        die(k, "未知字段: %s（可用: %s）"
+            % (k, ", ".join(list(FLAGS) + list(FBKEYS) + list(ARRAYKEYS))))
 
 # 2) 类型 / 取值
 out = {}
@@ -2489,6 +2679,8 @@ for k, v in d.items():
         if not 1 <= n <= 65535:
             die(k, "port 必须在 1-65535: %d" % n)
         out[k] = str(n)
+    elif k == "fallbacks":
+        out[k] = _norm_fallbacks(v)
     elif k == "ech":
         if isinstance(v, bool):
             out[k] = "on" if v else "off"
@@ -2522,7 +2714,14 @@ for k in FLAGS:
 for k in FBKEYS:
     if k in merged:
         sys.stdout.write("FB\t%s\t%s\n" % (k, merged[k]))
-sys.stdout.write("SUPPLIED\t%s\n" % ",".join(k for k in (list(FLAGS) + list(FBKEYS)) if k in merged))
+# fallbacks 数组走单独一行（FBA）：它不是 argv 旗标，也不是老的单值键 ——
+# bash 侧把它原样塞给 MK_FALLBACKS。键序已在 _norm_fallbacks 里钉死。
+if "fallbacks" in merged:
+    sys.stdout.write("FBA\t%s\n"
+                     % json.dumps(merged["fallbacks"], ensure_ascii=False,
+                                  separators=(",", ":")))
+sys.stdout.write("SUPPLIED\t%s\n" % ",".join(
+    k for k in (list(FLAGS) + list(FBKEYS) + list(ARRAYKEYS)) if k in merged))
 sys.stdout.write("OVERRIDDEN\t%s\n" % ",".join(over))
 for k in EFF:
     if k in merged:
@@ -2570,6 +2769,9 @@ PY
             fallback_alpn) fb_alpn="$_b" ;;
             fallback_path) fb_path="$_b" ;;
           esac ;;
+        FBA)
+          # fallbacks 数组（已由 python 侧校验/归一成 JSON 文本，键序钉死）
+          fb_arr="$_a" ;;
         MASKED) masked="$_a" ;;
         ERR)
           _djson="$(python3 -c 'import json,sys;print(json.dumps({"field":sys.argv[1]},ensure_ascii=False))' "$_a")"
@@ -2645,65 +2847,77 @@ PY
 
   # ------------------------------------------------------------ 回落 (fallbacks)
   #
-  # 内核里这个能力**早就有**（conf/lib/node_build.py:_fallbacks()：按
-  # opts["fallback_port"] 生成 settings.fallbacks[{dest,xver}]），这里只把
-  # 非交互入口接出来。两件事：
-  #   ① 通道: mknode 的 argv 前端**没有** --fallback* 旗标，唯一真源是环境变量
-  #      MK_FALLBACK_PORT（conf/mknode.sh 传进 python opts 的 fallback_port）。
-  #      所以 fallback_dest 走环境变量，不拼进 argv —— 拼了就是"未知参数"。
-  #   ② 互斥: mknode 的非交互回落分支只在 tls + 非 nginx + vless/trojan +
-  #      没有 ML-KEM 时才认 MK_FALLBACK_PORT。**不满足时它静默跳过**，于是
-  #      "回执说有回落、片段里没有" —— 所以三条互斥必须在**调 mknode 之前**
-  #      就拦成 INVALID_ARGUMENT(2)，并且 data.field 指到 fallback_dest。
-  local _fb_spec="" _fb_cols="" _fb_tr="" _fb_sec="" _fb_enh=""
-  local _fb_tier="${tier:-cdn}"
-  if [[ -n "$fb_dest$fb_name$fb_alpn$fb_path" ]]; then
-    _fb_spec="$(_kctl_preset_spec "$ROOT/conf/lib/preset.sh" "$proto" 2>/dev/null)" || _fb_spec=""
-    _fb_cols="$(_kctl_preset_cols "$_fb_spec" "${preset:-1}" 2>/dev/null)" || _fb_cols=""
-    IFS=$'\t' read -r _fb_tr _fb_sec _fb_enh <<< "$_fb_cols"
-    if [[ -z "$_fb_sec" ]]; then
-      # 不知道这条预置是什么安全层, 就不猜 —— 猜错的后果是"回执与配置不一致"
-      JSON=1; _json_fail UNSUPPORTED \
-        "给了回落目标，但读不出预置表（$ROOT/conf/lib/preset.sh）—— 无法确认预置 ${preset:-1} 是不是 TLS 入站，不替你猜" \
-        '{"field":"fallback_dest","reason":"preset_source_unreadable"}' 3
-    fi
-    # ① 内核只对 VLESS/Trojan 实现了 fallbacks（_fallbacks() 对其它协议直接抛）
+  # 契约 R2-3 §3.2/§3.3（handoff/design-2026-12-12/R2-CONTRACT.md）：
+  #   `fallbacks` 是**数组**，每条 {dest,name,alpn,path,xver}；数组顺序**原样**
+  #   写进 settings.fallbacks（★ 内核按 (name,alpn,path) 精确匹配，不是按顺序，
+  #   见 docs/PCC-INTEGRATION.md §12.5）。老字段 `fallback_dest` 保留，
+  #   等价于一条只带 dest/xver 的回落，且**追加在数组末尾**（不覆盖）。
+  #
+  # 通道（为什么不是一个 argv 旗标）：
+  #   conf/mknode.sh 的 argv 前端没有 --fallback*，回落的真源是环境变量：
+  #     · MK_FALLBACKS    = JSON 数组文本（本轮新增；mknode 原样透传给
+  #                         deploy.py → conf/lib/node_build.py:_fallbacks()）
+  #     · MK_FALLBACK_PORT = 老通道（mknode 交互那一问 + 生成器末尾追加）
+  #   校验/归一化只有一份真源（node_build._fallbacks）；这里做的是**参数层**的闸：
+  #   把"内核一定会拒"或"一定会被静默丢弃"的输入拦在调 mknode 之前。
+  #
+  # 三条硬拦（契约 §3.2，一条都没放宽）：
+  #   ① protocol ∉ {vless,trojan}   → INVALID_ARGUMENT(2)，data.field=fallbacks
+  #   ② security != tls（含 REALITY）→ INVALID_ARGUMENT(2)，data.field=fallbacks
+  #   ③ VLESS decryption(ML-KEM) 与 fallbacks 内核级互斥 → **不写 fallbacks**，
+  #      并把这件事写进回执 data.warnings + data.fallbacks.applied=0。
+  #      ★ 这里**不**用 exit 2：契约 §3.2 要的是"保持现有行为（警告 + 不写），
+  #        但回执里必须出现 data.warnings"——拒掉整条 create 会让调用方连节点
+  #        都建不出来，而"到底写没写进去"由回执的 applied/entries 说清楚。
+  #      ★ 老通道（fallback_dest）原来对这一条是 exit 2；本轮按同一份契约统一成
+  #        "警告 + 不写 + 回执告警"，不再有两套口径。
+  local _fbc_tr="" _fbc_sec="" _fbc_enh=""
+  IFS=$'\t' read -r _fbc_tr _fbc_sec _fbc_enh <<< \
+    "$(_kctl_preset_cols "$(_kctl_preset_spec "$ROOT/conf/lib/preset.sh" "$proto" 2>/dev/null)" "${preset:-1}" 2>/dev/null)"
+  local _fb_field="fallbacks" _fb_src="" _fb_drop="" _fb_warn="" _fb_expect="[]"
+  local _fb_requested=0 _fb_applicable=0
+  # 出错时 data.field 用哪个名字：调用方写的是 fallbacks 就报 fallbacks；
+  # 只写了老字段就沿用 fallback_dest（PCC 侧对这两个名字都有处理）。
+  [[ -n "$fb_arr" ]] || _fb_field="fallback_dest"
+  # 「这条预置本来能不能回落」—— 只用来决定回执里要不要报 applied:0，不发任何东西。
+  if [[ "$_fbc_sec" == "tls" && "${tier:-cdn}" == "cdn" \
+        && ( "$proto" == "vless" || "$proto" == "trojan" ) ]]; then
+    _fb_applicable=1
+  fi
+  if [[ -n "$fb_arr" || -n "$fb_dest$fb_name$fb_alpn$fb_path" ]]; then
+    # ① 内核只对 VLESS/Trojan 实现了 fallbacks（node_build._fallbacks() 对其它协议直接抛）。
+    #    这条**不看预置表**，所以排在最前面 —— 协议都不对时不该先抱怨读不到预置。
     if [[ "$proto" != "vless" && "$proto" != "trojan" ]]; then
       JSON=1; _json_fail INVALID_ARGUMENT \
         "回落 (fallbacks) 只有 VLESS / Trojan 有 —— 内核只对这两种协议实现了它，$proto 上写了也不会生效" \
-        '{"field":"fallback_dest","reason":"protocol_not_supported","protocol":"'"$proto"'"}' 2
+        '{"field":"'"$_fb_field"'","reason":"protocol_not_supported","protocol":"'"$proto"'"}' 2
+    fi
+    if [[ -z "$_fbc_sec" ]]; then
+      # 不知道这条预置是什么安全层, 就不猜 —— 猜错的后果是"回执与配置不一致"
+      JSON=1; _json_fail UNSUPPORTED \
+        "给了回落，但读不出预置表（$ROOT/conf/lib/preset.sh）—— 无法确认预置 ${preset:-1} 是不是 TLS 入站，不替你猜" \
+        '{"field":"'"$_fb_field"'","reason":"preset_source_unreadable"}' 3
     fi
     # ② TLS-only：REALITY 有自己的 realitySettings.target，无加密入站判不出协议
-    if [[ "$_fb_sec" != "tls" ]]; then
+    if [[ "$_fbc_sec" != "tls" ]]; then
       JSON=1; _json_fail INVALID_ARGUMENT \
-        "回落只在 **TLS 入站**上有意义，而预置 ${preset:-1} 的安全层是 $_fb_sec。\
+        "回落只在 **TLS 入站**上有意义，而预置 ${preset:-1} 的安全层是 $_fbc_sec。\
 REALITY 有它自己的回落（realitySettings.target，用 --dest 给伪装域名）；\
 无加密入站连「是不是本协议」都判不了。两套不要混用 —— 要回落请选 TLS 预置（如 vless 预置 4/5/8）。" \
-        '{"field":"fallback_dest","reason":"security_not_tls","security":"'"$_fb_sec"'","preset":"'"${preset:-1}"'"}' 2
+        '{"field":"'"$_fb_field"'","reason":"security_not_tls","security":"'"$_fbc_sec"'","preset":"'"${preset:-1}"'"}' 2
     fi
     # ③ nginx 档: TLS 由 nginx 终结，Xray 入站退化成明文（deploy.py 的
     #    eff_security=none）—— mknode 在这种档位下根本不会设 MK_FALLBACK_PORT。
-    if [[ "$_fb_tier" == "nginx" ]]; then
+    if [[ "${tier:-cdn}" == "nginx" ]]; then
       JSON=1; _json_fail INVALID_ARGUMENT \
         "回落要求 **Xray 自己终结 TLS**，而 --tier nginx 是 nginx 终结 TLS（Xray 入站退化成明文，\
-deploy.py 算出来的 eff_security=none），mknode 在 nginx 档位下不会设 MK_FALLBACK_PORT —— \
-回落会被静默丢掉。要回落请用 --tier cdn。" \
-        '{"field":"fallback_dest","reason":"tier_nginx","tier":"nginx"}' 2
+deploy.py 算出来的 eff_security=none），mknode 在 nginx 档位下不会设回落 —— \
+会被静默丢掉。要回落请用 --tier cdn。" \
+        '{"field":"'"$_fb_field"'","reason":"tier_nginx","tier":"nginx"}' 2
     fi
-    # ④ 与 VLESS 会话加密 (decryption, ML-KEM) 内核级硬互斥。
-    #    内核原文 (infra/conf/vless.go): VLESS settings: "fallbacks" can not be
-    #    used together with "decryption"。生成器遇到这组合是"警告 + 不写
-    #    fallbacks"，适配层不复制那种半成功：直接拒，并说清为什么。
-    case ",$_fb_enh," in
-      *",mlkem,"*)
-        JSON=1; _json_fail INVALID_ARGUMENT \
-          "预置 ${preset:-1} 带 ML-KEM 会话加密（decryption），它与回落 (fallbacks) 在内核里是**硬互斥**：\
-VLESS settings: \"fallbacks\" can not be used together with \"decryption\"。\
-两者只能取一个 —— 要回落请换不带 ML-KEM 的 TLS 预置（vless 预置 4/8），要后量子就关回落。" \
-          '{"field":"fallback_dest","reason":"decryption_conflict","enh":"'"$_fb_enh"'","preset":"'"${preset:-1}"'"}' 2 ;;
-    esac
-    # ⑤ 三个占位键：生成器只发一条默认回落（dest/xver），没有 name/alpn/path
-    #    分流。宁可报错，也不让它们静默消失（见 schema 里的 wired=false）。
+    # ④ 老字段的三个占位键：它们的语义已经被 fallbacks 数组完全覆盖（按
+    #    name/alpn/path 分流），四条回落里的"其中一条"表达不出来 —— 悄悄并进
+    #    数组会让调用方以为"多了一条"。宁可报错，也不做假成功。
     local _fb_k _fb_v
     for _fb_k in fallback_name fallback_alpn fallback_path; do
       case "$_fb_k" in
@@ -2713,42 +2927,85 @@ VLESS settings: \"fallbacks\" can not be used together with \"decryption\"。\
       esac
       if [[ -n "$_fb_v" ]]; then
         JSON=1; _json_fail INVALID_ARGUMENT \
-          "$_fb_k=$_fb_v 暂未接入生成器：conf/lib/node_build.py 的 _fallbacks() 只生成一条默认回落（dest/xver），\
-没有按 name/alpn/path 的多路分流。这个适配层**不做假成功** —— 填了它不会出现在片段里，所以直接拒绝。\
-需要按 SNI/ALPN/path 分流的话得先扩生成器，另立项。" \
-          '{"field":"'"$_fb_k"'","reason":"generator_not_wired","wired":false,"effective_key":"fallback_dest"}' 2
+          "$_fb_k=$_fb_v 不接受自定义：单条回落的 SNI/ALPN/路径分流已经由 \
+**fallbacks 数组**表达（每条可带 name/alpn/path），老的三格只是历史占位。\
+要分流请写 fallbacks；只想改默认回落就写 fallback_dest。" \
+          '{"field":"'"$_fb_k"'","reason":"use_fallbacks_array","effective_key":"fallbacks"}' 2
       fi
     done
-    # ⑥ 目标形态：纯端口（= 127.0.0.1:<端口>）/ [IPv6]:port / host:port。
-    #    生成器的 _fallbacks() 对"既不是端口、又不含冒号"的字符串是 ValueError，
-    #    unix socket 还没接。
+    # ⑤ 老字段 fallback_dest（如果数组也在，它就是要**追加到末尾**的那一条）：
+    #    形态 + 本机硬闸与以前完全一致（2026-12-10 用户要求，没有放宽）。
+    #    目标形态：纯端口（= 127.0.0.1:<端口>）/ [IPv6]:port / host:port。
     local _fb_ok=0 _fb_host="" _fb_p=""
-    if [[ "$fb_dest" =~ ^[0-9]+$ ]]; then
-      (( 10#$fb_dest >= 1 && 10#$fb_dest <= 65535 )) && _fb_ok=1
-    elif [[ "$fb_dest" =~ ^\[([0-9A-Fa-f:]+)\]:([0-9]{1,5})$ ]]; then
-      _fb_host="${BASH_REMATCH[1]}"; _fb_p="${BASH_REMATCH[2]}"
-      (( 10#${_fb_p} >= 1 && 10#${_fb_p} <= 65535 )) && _fb_ok=1
-    elif [[ "$fb_dest" =~ ^([A-Za-z0-9._-]+):([0-9]{1,5})$ ]]; then
-      _fb_host="${BASH_REMATCH[1]}"; _fb_p="${BASH_REMATCH[2]}"
-      (( 10#${_fb_p} >= 1 && 10#${_fb_p} <= 65535 )) && _fb_ok=1
-    fi
-    if (( ! _fb_ok )); then
-      JSON=1; _json_fail INVALID_ARGUMENT \
-        "回落目标 $fb_dest 不合法：只收**本机端口**(如 8080，等价 127.0.0.1:8080)、\
-**127.0.0.1:8080**、**[::1]:8080** 或本机网卡地址。unix socket / 目录路径生成器还没接；\
-「静态目录」由 PCC 的内置静态服务跑在一个本机端口上（默认 127.0.0.1:18080）—— dest 只认 TCP 目标。" \
-        '{"field":"fallback_dest","reason":"bad_dest","value":"'"$fb_dest"'"}' 2
-    fi
-    # ⑦ **硬闸：回落目标必须是本机**（2026-12-10 用户要求）。
-    #    dest 指向远端真站 = 这台机器变成别人的免费中转 —— 公网 IP 与任何域名
-    #    一律拒（纯端口已经等价 127.0.0.1，不需要再判）。主机名只放行 localhost。
-    if [[ -n "$_fb_host" ]] && ! _kctl_is_local_addr "$_fb_host"; then
-      JSON=1; _json_fail INVALID_ARGUMENT \
-        "回落目标 $_fb_host:$_fb_p 指向的不是本机 —— 回落目标必须是本机端口，不能指向外部站点，\
+    if [[ -n "$fb_dest" ]]; then
+      if [[ "$fb_dest" =~ ^[0-9]+$ ]]; then
+        (( 10#$fb_dest >= 1 && 10#$fb_dest <= 65535 )) && _fb_ok=1
+      elif [[ "$fb_dest" =~ ^\[([0-9A-Fa-f:]+)\]:([0-9]{1,5})$ ]]; then
+        _fb_host="${BASH_REMATCH[1]}"; _fb_p="${BASH_REMATCH[2]}"
+        (( 10#${_fb_p} >= 1 && 10#${_fb_p} <= 65535 )) && _fb_ok=1
+      elif [[ "$fb_dest" =~ ^([A-Za-z0-9._-]+):([0-9]{1,5})$ ]]; then
+        _fb_host="${BASH_REMATCH[1]}"; _fb_p="${BASH_REMATCH[2]}"
+        (( 10#${_fb_p} >= 1 && 10#${_fb_p} <= 65535 )) && _fb_ok=1
+      fi
+      if (( ! _fb_ok )); then
+        JSON=1; _json_fail INVALID_ARGUMENT \
+          "回落目标 $fb_dest 不合法：只收**本机端口**(如 8080，等价 127.0.0.1:8080)、\
+**127.0.0.1:8080**、**[::1]:8080** 或本机网卡地址。unix socket / 目录路径请写进 \
+fallbacks 数组的 dest（那里支持 /path 与 @abstract）；\
+「静态目录」由 PCC 的内置静态服务跑在一个本机端口上（默认 127.0.0.1:18080）。" \
+          '{"field":"fallback_dest","reason":"bad_dest","value":"'"$fb_dest"'"}' 2
+      fi
+      # **硬闸：回落目标必须是本机**。dest 指向远端真站 = 这台机器变成别人的
+      # 免费中转 —— 公网 IP 与任何域名一律拒（纯端口已经等价 127.0.0.1）。
+      if [[ -n "$_fb_host" ]] && ! _kctl_is_local_addr "$_fb_host"; then
+        JSON=1; _json_fail INVALID_ARGUMENT \
+          "回落目标 $_fb_host:$_fb_p 指向的不是本机 —— 回落目标必须是本机端口，不能指向外部站点，\
 否则这台机器会变成别人的免费中转。本机写法：纯端口 8080（= 127.0.0.1:8080）、127.0.0.1:8080、\
 [::1]:8080 或本机网卡地址；域名与公网 IP 一律不收。" \
-        '{"field":"fallback_dest","reason":"remote_dest","value":"'"$fb_dest"'","host":"'"$_fb_host"'"}' 2
+          '{"field":"fallback_dest","reason":"remote_dest","value":"'"$fb_dest"'","host":"'"$_fb_host"'"}' 2
+      fi
     fi
+    # ⑥ 归一成"要写进配置的数组"（数组 + 末尾追加的老字段），老字段形状与
+    #    node_build._fb_legacy() 逐字节一致：{"dest": <端口或字符串>, "xver": 0}。
+    if [[ -n "$fb_arr" ]]; then
+      _fb_src="fallbacks"
+      [[ -n "$fb_dest" ]] && _fb_src="fallbacks+fallback_dest"
+      _fb_expect="$(_kctl_fb_merge "$fb_arr" "${fb_dest:-}" "${fb_xver:-0}")"
+      [[ -n "$_fb_expect" ]] || {
+        JSON=1; _json_fail INTERNAL "合并 fallbacks 数组失败（内部错误）" "null" 1; }
+    else
+      _fb_src="fallback_dest"
+      _fb_expect="$(_kctl_fb_merge "[]" "$fb_dest" "${fb_xver:-0}")"
+      [[ -n "$_fb_expect" ]] || {
+        JSON=1; _json_fail INTERNAL "归一 fallback_dest 失败（内部错误）" "null" 1; }
+    fi
+    _fb_requested="$(printf '%s' "$_fb_expect" | python3 -c \
+      'import json,sys; print(len(json.load(sys.stdin)))' 2>/dev/null)" || _fb_requested=0
+    # ⑦ 与 VLESS 会话加密 (decryption, ML-KEM) 内核级硬互斥。
+    #    内核原文 (infra/conf/vless.go:155-157):
+    #        VLESS settings: "fallbacks" can not be used together with "decryption"
+    #    生成器遇到这组合是"警告 + 不写 fallbacks"，这里照同一份语义落：
+    #    **不发**回落（所以片段里一定没有），并把警告放进回执 data.warnings。
+    case ",$_fbc_enh," in
+      *",mlkem,"*)
+        _fb_drop="decryption_conflict"
+        _fb_warn="预置 ${preset:-1} 带 ML-KEM 会话加密（decryption），它与回落 (fallbacks) 在内核里是**硬互斥**：VLESS settings: \"fallbacks\" can not be used together with \"decryption\"。本次**没有**写入任何回落（requested=$_fb_requested, applied=0）——要回落请换不带 ML-KEM 的 TLS 预置（vless 预置 4/8），要后量子就接受没有回落。"
+        _fb_expect="[]" ;;
+    esac
+  fi
+
+  # mknode / 片段的回落输入：**只有一条路**。
+  #   · 数组通道 → MK_FALLBACKS（已把老字段追加到末尾，所以不再设 MK_FALLBACK_PORT：
+  #     设了会被 mknode 的"目标端口没人听"守卫二次确认后静默丢弃）；
+  #   · 老通道   → MK_FALLBACK_PORT（mknode 交互那一问的同一份输入）；
+  #   · 互斥降级 → 两个都空。
+  local _fb_env_arr="" _fb_env_port=""
+  if [[ -n "$_fb_drop" ]]; then
+    :
+  elif [[ -n "$fb_arr" ]]; then
+    _fb_env_arr="$_fb_expect"
+  elif [[ -n "$fb_dest" ]]; then
+    _fb_env_port="$fb_dest"
   fi
 
   local mk="$ROOT/conf/mknode.sh"
@@ -2791,7 +3048,8 @@ VLESS settings: \"fallbacks\" can not be used together with \"decryption\"。\
   #   --fallback* 选项（拼进去只会撞上它的 `未知参数` 分支），它认的唯一
   #   真源就是 MK_FALLBACK_PORT。显式清空是为了"这次没要回落"时也不吃
   #   调用方环境里的残值。
-  out="$(cd "$ROOT" && MK_FALLBACK_PORT="${fb_dest:-}" \
+  out="$(cd "$ROOT" && MK_FALLBACK_PORT="${_fb_env_port:-}" \
+         MK_FALLBACKS="${_fb_env_arr:-}" \
          timeout "$timeout" bash "$mk" "${argv[@]}" 2>"$logf" </dev/null)"; rc=$?
 
   local tail3=""
@@ -2839,9 +3097,17 @@ print("%s\t%s" % (d.get("code") or "", (d.get("message") or "").replace("\n", " 
   fi
 
   # 成功也必须复核产物: "退出码 0 但文件不在"是本项目踩过的坑。
-  # 回落同样复核（KCTL_FB_DEST 非空 → 片段里必须有 "fallbacks"）。
+  # 回落同样复核 —— 而且是**逐条逐字**复核（§R2-3）：
+  #   ① 请求的数组（含末尾追加的老字段）必须与片段里的 settings.fallbacks **完全相等**
+  #      （少一条/改一个键都是配置变化，不是"顺序无所谓"）;
+  #   ② 契约 §3.2 要求"互斥降级"出现在回执 data.warnings 里 —— 这里连同
+  #      data.fallbacks（source/requested/applied/entries/dropped）一起产出。
   local data
-  data="$(printf '%s' "$out" | KCTL_FB_DEST="${fb_dest:-}" python3 -c '
+  data="$(printf '%s' "$out" | \
+    KCTL_FB_EXPECT="${_fb_expect:-[]}" KCTL_FB_SOURCE="${_fb_src:-}" \
+    KCTL_FB_DROP="${_fb_drop:-}" KCTL_FB_WARN="${_fb_warn:-}" \
+    KCTL_FB_REQUESTED="${_fb_requested:-0}" KCTL_FB_APPLICABLE="${_fb_applicable:-0}" \
+    python3 -c '
 import json, os, sys
 raw = sys.stdin.read().strip()
 try:
@@ -2866,28 +3132,123 @@ for _k in ("public_host", "public_host_source", "short_id", "notes"):
     _v = dd.get(_k)
     if _v is not None:
         _passthru[_k] = _v
-# ---- 回落复验: 要了回落就必须在片段里真的看到 "fallbacks" ----
-# ★ mknode 的回落守卫有一条"目标端口上没人听就别回落"的二次确认
-#   （它宁可丢弃也不让探测者拿到 502）。非交互下那个 read 直接 EOF,
-#   于是回落被**静默丢弃**、退出码仍然是 0 —— 这正是本项目最恨的
-#   "回执说有、配置里没有"。所以这里读片段复核，不一致就报错。
-_fbwant = os.environ.get("KCTL_FB_DEST", "").strip()
-if _fbwant:
-    try:
-        with open(cfg, encoding="utf-8") as _f:
-            _txt = _f.read()
-    except OSError:
-        print("ERR\tconfig 读不了: %s" % cfg); sys.exit(0)
-    if "\"fallbacks\"" not in _txt:
-        print("ERRFB\t回落目标 %s 没有落进片段（%s 里没有 \"fallbacks\"）: "
-              "mknode 的回落守卫在\"该端口上没有服务在听\"时会自动改成不回退，"
-              "而它退出码仍然是 0。本适配层不把它报成成功。" % (_fbwant, os.path.basename(cfg)))
-        sys.exit(0)
-print("OK\t" + json.dumps(dict({"kernel": "xray", "node": node,
-                               "protocol": dd.get("protocol") or "",
-                               "port": int(port),
-                               "config": os.path.abspath(cfg)}, **_passthru),
-                         ensure_ascii=False))
+
+# ---- 回落复验 + 回执 ----
+# ★ 为什么读片段而不信退出码: mknode 的回落守卫有一条"目标端口上没人听就别回落"
+#   的二次确认, 非交互下 read 直接 EOF, 于是回落被**静默丢弃**、退出码仍然是 0 ——
+#   这正是本项目最恨的"回执说有、配置里没有"。
+_raw_exp = (os.environ.get("KCTL_FB_EXPECT") or "").strip()
+try:
+    _expect = json.loads(_raw_exp) if _raw_exp else []
+except Exception:
+    print("ERR\t回落期望值不是合法 JSON（内部错误）: %r" % _raw_exp); sys.exit(0)
+if not isinstance(_expect, list):
+    print("ERR\t回落期望值不是数组（内部错误）: %r" % _raw_exp); sys.exit(0)
+_drop = (os.environ.get("KCTL_FB_DROP") or "").strip()
+_src = (os.environ.get("KCTL_FB_SOURCE") or "").strip()
+_warn = (os.environ.get("KCTL_FB_WARN") or "").strip()
+try:
+    _req = int(os.environ.get("KCTL_FB_REQUESTED") or 0)
+except (TypeError, ValueError):
+    _req = 0
+_applicable = (os.environ.get("KCTL_FB_APPLICABLE") or "0") == "1"
+try:
+    with open(cfg, encoding="utf-8") as _f:
+        _frag = json.load(_f)
+except Exception as e:
+    print("ERR\t片段不是合法 JSON: %s (%s)" % (cfg, e)); sys.exit(0)
+_inb = None
+for _i in (_frag.get("inbounds") or []):
+    if isinstance(_i, dict) and _i.get("tag") == node:
+        _inb = _i; break
+if _inb is None:
+    _ibs = _frag.get("inbounds") or []
+    _inb = _ibs[0] if _ibs else {}
+_actual = ((_inb.get("settings") or {}).get("fallbacks")) or []
+if not isinstance(_actual, list):
+    print("ERR\t片段里的 fallbacks 不是数组: %r" % (_actual,)); sys.exit(0)
+if _drop and _actual:
+    print("ERR\t回落声明为互斥降级, 片段里却有 fallbacks: %s"
+          % json.dumps(_actual, ensure_ascii=False)); sys.exit(0)
+if _expect and _actual != _expect:
+    print("ERRFB\t回落没有按请求落进片段: 期望 %s / 实际 %s"
+          % (json.dumps(_expect, ensure_ascii=False),
+             json.dumps(_actual, ensure_ascii=False))); sys.exit(0)
+if not _expect and _actual:
+    print("ERR\t没有请求回落, 片段里却有 fallbacks: %s"
+          % json.dumps(_actual, ensure_ascii=False)); sys.exit(0)
+
+_out = dict({"kernel": "xray", "node": node,
+             "protocol": dd.get("protocol") or "",
+             "port": int(port),
+             "config": os.path.abspath(cfg)}, **_passthru)
+# data.fallbacks：真实生效值（从片段里读回来的），不是"想要值"
+if _applicable or _req or _actual:
+    _out["fallbacks"] = {
+        "source": _src or None,
+        "requested": _req,
+        "applied": len(_actual),
+        "entries": _actual,
+        "dropped": _drop or None,
+        "channel": "MK_FALLBACKS / MK_FALLBACK_PORT → conf/mknode.sh → "
+                   "conf/lib/deploy.py → node_build._fallbacks()",
+    }
+    _out["fallbacks_source"] = _src or None
+# 老键 data.fallback 保留（PCC 已在读）：只表达"一条默认回落"的旧语义，
+# dest 仍是**字符串**（老回执的类型，不改）。
+_dflt = None
+for _e in _actual:
+    if "name" not in _e and "alpn" not in _e and "path" not in _e:
+        _dflt = _e
+if _dflt is None and _actual:
+    _dflt = _actual[-1]
+if _dflt is not None:
+    _out["fallback"] = {"dest": str(_dflt.get("dest", "")),
+                        "name": "", "alpn": "", "path": "",
+                        "xver": _dflt.get("xver", 0), "applied": True}
+elif _applicable and not _drop:
+    _out["fallback"] = {"dest": "", "name": "", "alpn": "", "path": "",
+                        "xver": 0, "applied": False}
+# data.warnings：契约 §3.2 —— 互斥降级不许只留在 stderr 里
+_warns = []
+if _drop:
+    _warns.append({"field": "fallbacks", "reason": _drop,
+                   "requested": _req, "applied": 0, "message": _warn})
+# ★ 内核实测语义（RN, xray 26.11.9）：fallbacks 按 (name, alpn, path) **三级精确匹配**，
+#   不是按数组顺序。某个 (name, alpn) 组只要有带 path 的条目，就必须同组再有一条
+#   path 为空的"组默认"，否则该组其它请求直接 failed to find the default "path"
+#   config 被断开（配置能过 -test、请求进来就断）。这种半残状态必须在回执里说出来。
+_groups = {}
+for _e in _expect:
+    if isinstance(_e, dict):
+        _groups.setdefault((_e.get("name", ""), _e.get("alpn", "")),
+                           []).append(_e.get("path", ""))
+for (_gn, _ga), _paths in _groups.items():
+    if any(_paths) and not any(not _p for _p in _paths):
+        # 建议补法必须**可照做**（契约 §3.2 修订版）：dest 取同组第一条的 dest。
+        _sug = {}
+        for _e in _expect:
+            if (isinstance(_e, dict) and _e.get("name", "") == _gn
+                    and _e.get("alpn", "") == _ga):
+                _sug = {"dest": _e.get("dest")}
+                if _gn:
+                    _sug = {"name": _gn, **_sug}
+                if _ga:
+                    _sug = {**_sug, "alpn": _ga}
+                break
+        _warns.append({
+            "field": "fallbacks", "reason": "no_group_default",
+            "name": _gn, "alpn": _ga, "suggested": _sug,
+            "message": "回落分组 (name=%r, alpn=%r) 里有带 path 的条目，却没有同组 "
+                       "path 为空的默认回落。内核按 (name, alpn, path) 三级精确匹配"
+                       "（不是按数组顺序），该组其它 path 的请求会被直接断开："
+                       "failed to find the default \"path\" config。"
+                       "修法：同组再补一条不带 path 的回落，例如 %s"
+                       "（dest 换成你真正想落的地方）。"
+                       % (_gn, _ga, json.dumps(_sug, ensure_ascii=False))})
+if _warns:
+    _out["warnings"] = _warns
+print("OK\t" + json.dumps(_out, ensure_ascii=False))
 ' 2>/dev/null)" || data=""
   case "$data" in
     OK$'\t'*)
@@ -3030,10 +3391,13 @@ print("OK\t" + json.dumps(dict({"kernel": "xray", "node": node,
       fi
       # 回落: 只有"这条预置本来就能回落"时, "不回落"才算我替你决定的 ——
       # reality / none / nginx 档上它根本不是选项, 报出来就是噪音。
-      if [[ -z "$fb_dest" && "$_esec" == "tls" && "$_etr" != "" \
-            && "${tier:-cdn}" == "cdn" \
+      # 字段名用**现在的** schema 名（fallbacks 数组；老键 fallback_dest 也算给了）。
+      if [[ "$_esec" == "tls" && "$_etr" != "" && "${tier:-cdn}" == "cdn" \
             && ( "$proto" == "vless" || "$proto" == "trojan" ) ]]; then
-        case "$_sup" in *",fallback_dest,"*) ;; *) _ud+=(fallback_dest) ;; esac
+        case "$_sup" in
+          *",fallbacks,"*|*",fallback_dest,"*) ;;
+          *) _ud+=(fallbacks) ;;
+        esac
       fi
       case "$proto" in
         vless|vmess)       case "$_sup" in *",uuid,"*) ;; *) _ud+=(uuid) ;; esac ;;
@@ -3086,23 +3450,21 @@ elif esec == "tls" and not eff.get("cert"):
     eff["cert"] = "<auto>"
 d["effective"] = eff
 
-# ---- 回落 (fallbacks): 回执里给**生效值**, 不给"想要值" ----
+# ---- 回落 (fallbacks): 回执里的值**已经由上面的片段复核产出** --------------
 #
-# 通道只有一条: fallback_dest → MK_FALLBACK_PORT → node_build._fallbacks()
-# → settings.fallbacks[{dest, xver}]。所以 name/alpn/path 在这里恒为空
-# （它们根本没有被写进片段; 填非空值 create 早就拒了, 走不到这一步）。
-# xver=0 是生成器的默认（不发 PROXY protocol）—— 这是**真实生效值**,
-# 不是占位: mknode 从没把 xver 传给生成器。
-if fb_dest:
-    d["fallback"] = {"dest": fb_dest, "name": "", "alpn": "", "path": "",
-                     "xver": 0, "applied": True,
-                     "channel": "MK_FALLBACK_PORT → node_build._fallbacks()"}
-    eff["fallback_dest"] = fb_dest
-elif esec == "tls" and (tier or "cdn") == "cdn" and \
-        d.get("protocol") in ("vless", "trojan"):
-    # 能回落但这次没要 —— 也如实写出来, PCC 才知道"这格是空的, 不是没接上"
-    d["fallback"] = {"dest": "", "name": "", "alpn": "", "path": "",
-                     "xver": 0, "applied": False}
+# 谁也别在这里再写一遍：data.fallback（老键）与 data.fallbacks（新键，含
+# source/requested/applied/entries/dropped）都是**从落盘片段里读回来的真值**，
+# 在 create 的成功分支前面由"片段逐条对拍"那一步生成。这里只补 effective：
+#   · 老键 fallback_dest：把生效的默认回落回显进去（字符串，与老回执同型）;
+#   · 新键 fallbacks：回显**生效条数**（数组本身放在 data.fallbacks.entries，
+#     effective 里再放一遍会让回执膨胀一倍）。
+_fbeff = d.get("fallbacks") or {}
+if d.get("fallback", {}).get("applied") and d["fallback"].get("dest"):
+    eff["fallback_dest"] = d["fallback"]["dest"]
+elif (fb_dest or d.get("fallbacks_source")) and _fbeff.get("requested"):
+    eff["fallback_dest"] = fb_dest or "<dropped:%s>" % (_fbeff.get("dropped") or "?")
+if _fbeff:
+    eff["fallbacks"] = _fbeff.get("applied")
 
 # ---- REALITY shortId: 如实回执, 并在为空时把限制写在回执里 ----
 # 空 shortId 在 xray 里是**合法**的 (infra/conf/transport_security.go:135-146
@@ -3131,14 +3493,15 @@ print(json.dumps(d, ensure_ascii=False))
 PY
 )" "created" ;;
     ERRFB$'\t'*)
-      # 回落被要了、片段里却没有 —— 这是**参数层面的失败**（目标不可用），
-      # 不是内部错误，所以 exit 2 且 field 指到 fallback_dest。
+      # 回落被要了、片段里却没有（或与请求不一致）—— 这是**参数层面**的失败
+      # （回落目标不可用 / mknode 的监听守卫丢弃了它），不是内部错误：
+      # exit 2，data.field 指到调用方真正写的那个键（fallbacks 或 fallback_dest）。
       local fbwhy="${data#ERRFB$'\t'}"
       JSON=1
       _json_fail INVALID_ARGUMENT \
-        "$fbwhy 先让网站在 ${fb_dest} 上跑起来再建节点（探测者拿到 502 比不回落更显眼），或这次不填 fallback_dest。" \
+        "$fbwhy —— 回落没有落进配置。先让回落目标（网站/反代）在本机那个端口上跑起来再建节点（探测者拿到 502 比不回落更显眼），或这次不填回落。" \
         "$(python3 -c 'import json,sys
-print(json.dumps({"field":"fallback_dest","reason":"not_in_fragment","requested":sys.argv[1]},ensure_ascii=False))' "${fb_dest:-}")" 2 ;;
+print(json.dumps({"field":sys.argv[1],"reason":"not_in_fragment","expected":sys.argv[2]},ensure_ascii=False))' "${_fb_field:-fallbacks}" "${_fb_expect:-[]}")" 2 ;;
     *)
       local why="$data"
       [[ "$why" == ERR$'\t'* ]] && why="${why#ERR$'\t'}"
