@@ -301,15 +301,30 @@ cmd_capabilities() {
   # 直接 UNSUPPORTED(3)，硬写 supported:true 就是撒谎（面板-only 的根会踩到）。
   local service_ok="false"
   [[ "$role" == "client" || "$role" == "server" ]] && service_ok="true"
+  # server.stats：xray 用量接入（**默认关闭**）。真前提 = conf/ 目录在 +
+  # 本机能跑 xray（写入后要 `xray run -test -confdir` 校验）。**不**要求
+  # systemd 单元：沙箱/容器里照样能写片段+校验，只是不重启内核。
+  local stats_ok="false" stats_reason=""
+  if [[ -d "$ROOT/conf" ]]; then
+    if [[ -n "$xray_bin" && -x "$xray_bin" ]]; then
+      stats_ok="true"
+    else
+      stats_reason="本机找不到 xray 内核二进制（无法执行写入后的 xray run -test 校验）"
+    fi
+  else
+    stats_reason="服务端 conf/ 目录不存在（未安装）"
+  fi
   emit "$(python3 - "$role" "$has_server" "$remove_ok" "$SCHEMA" "$CLIENT_PREFIX" \
                           "$create_ok" "$create_protos" "$validate_ok" \
                           "$export_ok" "$xray_bin" "$vreason" \
                           "$upgrade_ok" "$upgrade_entry" "$ureason" \
                           "$schema_ok" "$client_prefix_ok" "$client_xbd_ok" \
-                          "$client_check_ok" "$service_ok" <<'PY'
+                          "$client_check_ok" "$service_ok" \
+                          "$stats_ok" "$stats_reason" "$ROOT" <<'PY'
 import json, sys
 role, hs, rok, schema, cprefix, cok, cprotos, vok, eok, kbin, vreason, \
-    uok, uentry, ureason, sok, cprefix_ok, cxbd_ok, ccheck_ok, svc_ok = sys.argv[1:20]
+    uok, uentry, ureason, sok, cprefix_ok, cxbd_ok, ccheck_ok, svc_ok, \
+    stok, sreason, root = sys.argv[1:23]
 b = lambda s: s == "true"
 protos = [p for p in (cprotos or "").split(",") if p]
 print(json.dumps({
@@ -439,6 +454,36 @@ print(json.dumps({
                                  if b(eok) else
                                  {"supported": False,
                                   "reason": "服务端 conf/ 目录不存在（未安装）"}),
+    # server.stats：xray 用量数据接入（**默认关闭**，不 enable 时 conf/ 一个
+    # 字节都不写）。enable 写 conf/90-api.json（api tag=api +
+    # StatsService/HandlerService + stats + policy + metrics 127.0.0.1:19001
+    # + dokodemo-door tag=api 127.0.0.1:19011）→ `xray run -test -confdir`
+    # 校验（失败删文件回滚）→ 重启 xrayls → 复核 19001 在听；disable 只删
+    # **自己写的**那一个文件；status 只读。读数口径 =
+    # GET http://127.0.0.1:19001/debug/vars 的 stats.inbound[tag]，
+    # 粒度 per-inbound（xray-debug-vars）。片段**不带** routing（闸门）。
+    "server.stats": ({"supported": True, "since": 3, "json": True,
+                      "default": "off",
+                      "actions": ["enable", "disable", "status"],
+                      "endpoint": "http://127.0.0.1:19001",
+                      "granularity": "per-inbound",
+                      "format": "xray-debug-vars",
+                      "secret_file": None,
+                      "config_fragment": "90-api.json",
+                      "config_ref": (root + "/conf/90-api.json") if root else None,
+                      "grpc_api": "http://127.0.0.1:19011（dokodemo-door tag=api）",
+                      "bind": "127.0.0.1-only",
+                      "restart": "xrayls.service",
+                      "verify": ["xray run -test -confdir",
+                                 "port 127.0.0.1:19001 listening"],
+                      "auto_rollback": True,
+                      "idempotent": True,
+                      "read_only": ["status"],
+                      "writes": ["conf/90-api.json"],
+                      "never_writes": ["conf/00-base.json", "conf/<节点>.json"]}
+                     if b(stok) else
+                     {"supported": False,
+                      "reason": sreason or "缺少 xray 内核二进制或 conf/ 目录"}),
     "service.control": ({"supported": True, "since": 1, "unit_role": role}
                         if b(svc_ok) else
                         {"supported": False,
@@ -841,6 +886,378 @@ PY
     invalid) JSON=1; _json_fail INVALID_CONFIG "$msg" "$data" 1 ;;
     unsupported) JSON=1; _json_fail UNSUPPORTED "$msg" "$data" 3 ;;
     *) JSON=1; _json_fail INTERNAL "${msg:-校验没跑起来}" "${data:-null}" 1 ;;
+  esac
+}
+
+# ================================================ server stats（用量接入，默认关闭）
+#
+# `kctl.sh server stats enable|disable|status --json`
+#
+# 面板那句 "xray 未开 api/stats（需追加 api+stats 配置并重启一次）" 是对的，
+# 但没人去做那一步 —— 这就是本开关存在的理由。默认**关闭**：不 enable 时
+# conf/ 目录一个字节都不写，内核行为与开启前逐字节相同（用 sha256 对比钉住）。
+#
+# 回执形状按 R3 契约 §2.1 钉死（**只有这 7 个键**，不增不减）：
+#   {enabled, endpoint, granularity:"per-inbound", format:"xray-debug-vars",
+#    secret_file:null, config_ref, reason}
+#
+# ★ 两个端口，**不是**同一个（本机 + RN 上 Xray 26.11.9 实测后定的）：
+#   * metrics.listen = 127.0.0.1:19001 → `GET /debug/vars`，一次拿到
+#     stats.inbound[tag] / outbound / user 三层；这是 PCC 真正读的口径，
+#     也就是回执里的 endpoint。
+#   * api.listen = 127.0.0.1:19011 → gRPC 控制面（xray api statsquery /
+#     statsonline / AddInbound…）。
+#   为什么不用契约 §2.2 字面写的 "dokodemo-door 入站 tag=api"：
+#     ① dokodemo 不是 HTTP 服务，`curl 19001/debug/vars` 只能拿到 0 字节
+#        （实测日志是 "accepted tcp:…"：它在转发，不是在响应）；
+#     ② 26.11.9 上要让 tag=api 的 dokodemo 真正接进 API，还得有一条
+#        `routing{rules:[{inboundTag:["api"],outboundTag:"api"}]}` —— 而
+#        confdir 是 Override 语义、本仓 `tools/check_routing_single.sh` 是硬
+#        闸门，独立片段**不许**带 routing。实测无 routing 时该入站只把连接
+#        转回自己（gRPC 客户端 dial 超时、内核不接单）。
+#     所以控制面改用内核自带的 `api.listen`（不需要 routing，不需要入站）。
+#   两个 listener 抢同一端口时 `xray run -test` 照样回 "Configuration OK."
+#   （test 不 bind），到运行时必有一个起不来 —— 所以 enable 写完必须**真的**
+#   复核端口在听，不能只信 -test。
+#
+# ★ 新片段不带 routing：confdir 是 Override 语义，`tools/check_routing_single.sh`
+#   是硬闸门。本文件只碰 api / stats / policy / metrics / 一个 dokodemo 入站。
+#
+# ★ 只动自己写的 conf/90-api.json：不改 00-base.json、不碰任何节点片段；
+#   disable 只删这一个文件，而且删完要再跑一次 -test 才算数。
+_KCTL_STATS_PORT=19001
+_KCTL_STATS_API_PORT=19011
+_KCTL_STATS_ENDPOINT="http://127.0.0.1:19001"
+_KCTL_STATS_TEST_TAIL=""
+
+_kctl_stats_conf() { printf '%s' "$ROOT/conf/90-api.json"; }
+
+# 这份 90-api.json 是不是**本开关**写的：ours / foreign / absent。
+# 认领判据只看我们真正依赖的三件事（api.tag=api + StatsService + metrics
+# 127.0.0.1:19001），不看"文件存在"这种弱证据 —— 否则别人手写的 api 片段
+# 会被 enable 当成"已开启"，disable 又把它删掉（越界删别人的配置）。
+_kctl_stats_state() {
+  local f; f="$(_kctl_stats_conf)"
+  [[ -f "$f" ]] || { printf 'absent'; return 0; }
+  python3 - "$f" <<'PY' 2>/dev/null || printf 'foreign'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    print("foreign")
+    raise SystemExit(0)
+if not isinstance(d, dict):
+    print("foreign")
+    raise SystemExit(0)
+api = d.get("api")
+met = d.get("metrics")
+svc = api.get("services") if isinstance(api, dict) else None
+ok = (isinstance(api, dict) and api.get("tag") == "api"
+      and isinstance(svc, list) and "StatsService" in svc
+      and isinstance(met, dict) and str(met.get("listen") or "") == "127.0.0.1:19001"
+      and isinstance(d.get("stats"), dict))
+print("ours" if ok else "foreign")
+PY
+}
+
+# 片段内容。**字节稳定**：enable 幂等路径根本不重写文件（用 md5 证明），
+# 这里的文本只在第一次 enable 时落盘。
+#   * 不带 routing（闸门）；
+#   * 不写 0.0.0.0（api 无鉴权：拿到端口=拿到内核控制权，只许回环）；
+#   * policy 里 system 开入站上下行、levels.0 开用户上下行 + 在线统计
+#     （statsonline 在回环来源下恒 0，这是内核行为，见 docs/PCC-INTEGRATION.md）。
+_kctl_stats_payload() {
+  cat <<'JSON'
+{
+  "api": {
+    "tag": "api",
+    "services": ["StatsService", "HandlerService"],
+    "listen": "127.0.0.1:19011"
+  },
+  "stats": {},
+  "policy": {
+    "levels": {
+      "0": {
+        "statsUserUplink": true,
+        "statsUserDownlink": true,
+        "statsUserOnline": true
+      }
+    },
+    "system": {
+      "statsInboundUplink": true,
+      "statsInboundDownlink": true
+    }
+  },
+  "metrics": {
+    "tag": "metrics",
+    "listen": "127.0.0.1:19001"
+  }
+}
+JSON
+}
+
+# 与 `server config validate` **同一条命令**（xray run -test -confdir），
+# 只是这里要的是退出码 + 尾部原文，用来做"失败删文件回滚"的判据。
+_kctl_stats_kernel_test() {   # 0=通过；非 0=内核拒绝（原因在 _KCTL_STATS_TEST_TAIL）
+  local bin out rc
+  bin="$(_kctl_kernel_bin 2>/dev/null || true)"
+  if [[ -z "$bin" || ! -x "$bin" ]]; then
+    _KCTL_STATS_TEST_TAIL="找不到 xray 内核二进制（XRAY_BIN / 单元 ExecStart / \$XRAY_BASE/xrayls / PATH）"
+    return 127
+  fi
+  out="$(timeout 120 "$bin" run -test -confdir "$ROOT/conf" 2>&1)"; rc=$?
+  _KCTL_STATS_TEST_TAIL="$(printf '%s' "$out" | tail -6 | tr '\n' ' ' | cut -c1-800)"
+  return "$rc"
+}
+
+# 等端口**真的**在听（只等，不下结论：结论由调用方按三态给）。
+_kctl_stats_wait_listen() { # <port> [tries] -> 0 在听 / 1 确认没在听 / 2 测不了
+  local p="$1" tries="${2:-20}" i rc
+  for ((i = 0; i < tries; i++)); do
+    _kctl_port_probe "$p" tcp; rc=$?
+    (( rc == 0 )) && return 0
+    (( rc == 2 )) && return 2
+    sleep 0.5
+  done
+  return 1
+}
+
+# 重启 xrayls 的口径与 create/upgrade 一致：只在**受管安装 + 单元在且 active**
+# 时动服务；沙箱（XRAY_BASE 覆盖）一律不碰生产单元。
+_kctl_stats_restart_unit() { # -> restarted|restart-failed|no-unit|unit-inactive|not-managed
+  _kctl_has_unit "xrayls.service" || { printf 'no-unit'; return 0; }
+  [[ "$(systemctl is-active xrayls 2>/dev/null | tr -d '[:space:]')" == "active" ]] \
+    || { printf 'unit-inactive'; return 0; }
+  _kctl_is_managed_install || { printf 'not-managed'; return 0; }
+  if _kctl_upgrade_restart "xrayls.service"; then printf 'restarted'; else printf 'restart-failed'; fi
+}
+
+# 回执：契约 §2.1 的 7 个键，一个不多一个不少。
+_kctl_stats_receipt() { # <true|false> <endpoint 或空> <reason>
+  python3 - "$1" "${2:-}" "${3:-}" "$(_kctl_stats_conf)" <<'PY'
+import json, sys
+en, ep, reason, cref = sys.argv[1:5]
+print(json.dumps({"enabled": en == "true",
+                  "endpoint": ep or None,
+                  "granularity": "per-inbound",
+                  "format": "xray-debug-vars",
+                  "secret_file": None,
+                  "config_ref": cref,
+                  "reason": reason or ""}, ensure_ascii=False))
+PY
+}
+
+# 失败时把"这次写进去的东西"撤掉（只在自己写过之后调用）。
+# 回滚 = 删文件 + 把内核拉回没开 stats 的形态，然后**再验一次**；回滚失败
+# 不假装成功，message 里点名要人工介入。
+_kctl_stats_rollback() { # <msg 前缀>
+  local why="$1" svc
+  rm -f "$(_kctl_stats_conf)" 2>/dev/null || true
+  svc="$(_kctl_stats_restart_unit)"
+  if ! _kctl_stats_kernel_test; then
+    JSON=1
+    _json_fail ROLLBACK_FAILED "$why；已删除 $(_kctl_stats_conf) 但回滚后 xray run -test 仍未通过：$_KCTL_STATS_TEST_TAIL。**需要人工介入**" "null" 1
+  fi
+  JSON=1
+  _json_fail INTERNAL "$why；已删除 $(_kctl_stats_conf) 回滚（服务：$svc，回滚后 xray run -test 通过）" "null" 1
+}
+
+# ---------------------------------------------------------------- enable
+_kctl_stats_enable() {
+  [[ $# -eq 0 ]] || { JSON=1; _json_fail INVALID_ARGUMENT "server stats enable 不接受参数：$1" "null" 2; }
+  local conf="$ROOT/conf" f; f="$(_kctl_stats_conf)"
+  [[ -d "$conf" ]] || { JSON=1; _json_fail UNSUPPORTED "服务端未安装（缺少 $conf）：不写任何配置" "null" 3; }
+  local bin; bin="$(_kctl_kernel_bin 2>/dev/null || true)"
+  [[ -n "$bin" && -x "$bin" ]] || {
+    JSON=1; _json_fail DEPENDENCY_MISSING \
+      "本机找不到 xray 内核二进制（XRAY_BIN / 单元 ExecStart / \$XRAY_BASE/xrayls / PATH）：没有它就没法做写入后的 xray run -test 校验，拒绝开启" "null" 7; }
+  local st; st="$(_kctl_stats_state)"
+  [[ "$st" == "foreign" ]] && {
+    JSON=1; _json_fail CONFLICT \
+      "$f 已存在，但不是本开关写的形状（需 api.tag=api + StatsService + metrics 127.0.0.1:19001）：不覆盖别人的配置，请人工核对后再试" "null" 5; }
+
+  local already=0 same=0 wrote=0 tmp="" pc=2 stale=0
+  if [[ "$st" == "ours" ]]; then
+    # 逐字节相同 = 真幂等（不重写、不重启）；只是"形状认领得上"但内容不同
+    # （上一版片段 / 被手改过）= 更新它，不能让旧内容永远卡在那儿。
+    if _kctl_stats_payload | cmp -s - "$f"; then same=1; else stale=1; fi
+  fi
+  already=$same
+  if (( ! already )); then
+    # 19001 已被别人占着就别写：写了 xrayls 也起不来，而 -test 不 bind、抓不到
+    # 这种冲突（实测两个 listener 抢同一端口，-test 仍回 Configuration OK.）。
+    # 只有"本来没有我们的片段"时才做这个预检：stale 时占着 19001 的正是旧片段。
+    if [[ "$st" == "absent" ]]; then
+      _kctl_port_probe "$_KCTL_STATS_PORT" tcp; pc=$?
+      (( pc == 0 )) && {
+        JSON=1; _json_fail CONFLICT \
+          "127.0.0.1:$_KCTL_STATS_PORT 已被占用（不是本开关的配置）：不抢端口" "null" 5; }
+    fi
+    tmp="$(mktemp "$conf/.90-api.json.XXXXXX" 2>/dev/null)" || tmp=""
+    [[ -n "$tmp" ]] || { JSON=1; _json_fail INTERNAL "无法在 $conf 里创建临时文件（权限？）" "null" 6; }
+    if ! _kctl_stats_payload >"$tmp"; then
+      rm -f "$tmp"; JSON=1; _json_fail INTERNAL "写临时片段失败：$tmp" "null" 1
+    fi
+    chmod 0644 "$tmp" 2>/dev/null || true
+    if ! mv -f "$tmp" "$f"; then
+      rm -f "$tmp"; JSON=1; _json_fail INTERNAL "片段落盘失败：$f" "null" 1
+    fi
+    wrote=1
+  fi
+
+  # ① 写入后立刻冷校验（与 server config validate 同一条命令）。
+  if ! _kctl_stats_kernel_test; then
+    local kt="$_KCTL_STATS_TEST_TAIL"
+    if (( wrote )); then
+      _kctl_stats_rollback "写入后 xray run -test 未通过：$kt"
+    fi
+    JSON=1
+    _json_fail INVALID_CONFIG "现有 90-api.json 未通过 xray run -test（本次未改动文件）：$kt" "null" 1
+  fi
+
+  # ② 幂等：已经开着、且端口在听 → 不重写、不重启，只重复回执。
+  local svc="noop" probe=2
+  if (( ! already )); then
+    svc=""                                   # 刚写进去的：必须重启才生效
+  else
+    _kctl_port_probe "$_KCTL_STATS_PORT" tcp; probe=$?
+    (( probe == 0 )) || svc=""               # 文件在但端口没听：补一次重启（自愈）
+  fi
+  if [[ "$svc" != "noop" ]]; then
+    svc="$(_kctl_stats_restart_unit)"
+    case "$svc" in
+      restarted)
+        _kctl_stats_wait_listen "$_KCTL_STATS_PORT" 20; probe=$?
+        if (( probe == 1 )); then
+          if (( wrote )); then
+            _kctl_stats_rollback "配置已写入且 xray run -test 通过，但 xrayls 重启后 127.0.0.1:$_KCTL_STATS_PORT 未监听（内核/端口层面拒绝了这份片段）"
+          fi
+          JSON=1
+          _json_fail INTERNAL "配置在盘上，但重启后 127.0.0.1:$_KCTL_STATS_PORT 仍未监听：读数不可用（本次未改动文件）" "null" 1
+        fi
+        ;;
+      restart-failed)
+        if (( wrote )); then
+          _kctl_stats_rollback "xrayls 重启失败（片段未生效）"
+        fi
+        JSON=1
+        _json_fail INTERNAL "xrayls 重启失败：配置在盘上但内核没加载（本次未改动文件）" "null" 1
+        ;;
+      *) : ;;
+    esac
+  fi
+
+  # ③ 回执：enabled 只看"文件在 + 端口在听"，服务没起来就如实说清楚。
+  local enabled="true" ep="$_KCTL_STATS_ENDPOINT" reason="" msg=""
+  case "$svc" in
+    noop) msg="已处于开启状态：conf/90-api.json 未改动（逐字节相同）、xrayls 未重启；GET $_KCTL_STATS_ENDPOINT/debug/vars 可取 stats.inbound[tag]" ;;
+    restarted) msg="已开启并重启 xrayls：GET $_KCTL_STATS_ENDPOINT/debug/vars 取 stats.inbound[tag]（per-inbound / xray-debug-vars）；gRPC API 在 127.0.0.1:$_KCTL_STATS_API_PORT" ;;
+    no-unit) msg="已开启（本机没有 xrayls 单元：按纪律不重启任何服务，以 xray run -test 通过为准；内核下次启动才会监听 $_KCTL_STATS_ENDPOINT）"
+             reason="配置已写入并通过 xray run -test，但本机没有 xrayls 单元，未重启、端口未验证" ;;
+    unit-inactive) msg="已开启（xrayls 当前不是 active：按纪律不替你拉起服务；内核下次启动才会监听 $_KCTL_STATS_ENDPOINT）"
+             reason="配置已写入并通过 xray run -test，但 xrayls 不是 active，未重启、端口未验证" ;;
+    not-managed) msg="已开启（本次不是受管安装 / 沙箱：不重启生产单元，以 xray run -test 通过为准）"
+             reason="配置已写入并通过 xray run -test，但本次判定为沙箱（非受管安装），未重启、端口未验证" ;;
+    *) msg="已开启：GET $_KCTL_STATS_ENDPOINT/debug/vars 取 stats.inbound[tag]" ;;
+  esac
+  [[ "$svc" == "restarted" && "$probe" == "2" ]] && \
+    msg="$msg；注：本机测不了端口监听（无 netlink / 无 /proc/net），以 /debug/vars 实读为准"
+  if (( already )); then
+    msg="$msg（重复 enable：未重复写入）"
+  elif (( stale )); then
+    msg="$msg（片段内容与当前版本不同，已按新形状重写）"
+  fi
+  emit "$(_kctl_stats_receipt "$enabled" "$ep" "$reason")" "$msg"
+}
+
+# ---------------------------------------------------------------- disable
+_kctl_stats_disable() {
+  [[ $# -eq 0 ]] || { JSON=1; _json_fail INVALID_ARGUMENT "server stats disable 不接受参数：$1" "null" 2; }
+  local f; f="$(_kctl_stats_conf)"
+  local st; st="$(_kctl_stats_state)"
+  local reason
+  case "$st" in
+    absent) reason="未开启（$f 不存在）：无需关闭，未做任何改动" ;;
+    foreign)
+      JSON=1; _json_fail CONFLICT \
+        "$f 存在，但不是本开关写的形状：按「只删自己写的文件」的约定，不删别人的配置，请人工核对" "null" 5 ;;
+  esac
+  if [[ "$st" == "absent" ]]; then
+    emit "$(_kctl_stats_receipt "false" "" "$reason")" "已处于关闭状态（幂等：没有本开关写的片段，未做任何改动）"
+    return 0
+  fi
+
+  # 删之前留一份内容：万一删完 conf 反而加载不了（例如只剩这一份片段），
+  # 原样写回并如实报错 —— 不能把用户的可用性赌在"删文件不会出错"上。
+  local bak="$f.kctl-bak"
+  cp -f "$f" "$bak" 2>/dev/null || bak=""
+  if ! rm -f "$f" 2>/dev/null || [[ -f "$f" ]]; then
+    [[ -n "$bak" ]] && rm -f "$bak"
+    JSON=1; _json_fail INTERNAL "删除 $f 失败（权限？）：未做改动" "null" 6
+  fi
+  if ! _kctl_stats_kernel_test; then
+    local kt="$_KCTL_STATS_TEST_TAIL"
+    if [[ -n "$bak" ]]; then cp -f "$bak" "$f" 2>/dev/null; chmod 0644 "$f" 2>/dev/null || true; rm -f "$bak"; fi
+    JSON=1
+    _json_fail INVALID_CONFIG "删除 $f 后 xray run -test 反而失败（conf 里没有别的片段？）：已原样还原，未重启服务。内核原文：$kt" "null" 1
+  fi
+  [[ -n "$bak" ]] && rm -f "$bak"
+
+  local svc; svc="$(_kctl_stats_restart_unit)"
+  local msg="已关闭：已删除 $f；xray run -test 通过"
+  if [[ "$svc" == "restarted" ]]; then
+    local i w=2
+    for i in $(seq 1 20); do
+      _kctl_port_probe "$_KCTL_STATS_PORT" tcp; w=$?
+      (( w == 1 )) && break
+      (( w == 2 )) && break
+      sleep 0.5
+    done
+    if (( w == 0 )); then
+      JSON=1; _json_fail INTERNAL \
+        "已删除 $f 并重启 xrayls，但 127.0.0.1:$_KCTL_STATS_PORT 仍在监听（可能是别的进程占用该端口；请人工确认）" "null" 1
+    fi
+    msg="$msg；xrayls 已重启，127.0.0.1:$_KCTL_STATS_PORT 已不再监听"
+    (( w == 2 )) && msg="$msg（注：本机测不了端口监听）"
+  else
+    msg="$msg；服务：$svc（未重启内核，内核下次启动才会卸掉该监听）"
+  fi
+  emit "$(_kctl_stats_receipt "false" "" "未开启（默认关闭）：已按 disable 删除 $f，内核行为回到开启前")" "$msg"
+}
+
+# ---------------------------------------------------------------- status（只读）
+_kctl_stats_status() {
+  [[ $# -eq 0 ]] || { JSON=1; _json_fail INVALID_ARGUMENT "server stats status 不接受参数：$1" "null" 2; }
+  local f; f="$(_kctl_stats_conf)"
+  local st enabled="false" ep="" reason="" probe=2
+  st="$(_kctl_stats_state)"
+  case "$st" in
+    absent)
+      reason="未开启（默认关闭）：$f 不存在，内核行为与开启前逐字节相同；执行 kctl.sh server stats enable 打开" ;;
+    foreign)
+      reason="$f 存在，但不是本开关写的形状（缺 api.tag=api / StatsService / metrics 127.0.0.1:19001）：不认领、也不删" ;;
+    ours)
+      # enabled = **开关状态**（片段在盘上、形状认领通过），与 systemd 的
+      # is-enabled / is-active 分开：端口没在听时 enabled 仍是 true，但 reason
+      # 必须点名"读数暂不可用"，不许让调用方以为已经能读到数。
+      enabled="true"; ep="$_KCTL_STATS_ENDPOINT"
+      _kctl_port_probe "$_KCTL_STATS_PORT" tcp; probe=$?
+      if (( probe == 1 )); then
+        reason="配置已在 $f，但 127.0.0.1:$_KCTL_STATS_PORT 未监听（xrayls 没重启 / 没在跑 / 内核拒了这份片段）：读数暂不可用"
+      elif (( probe == 2 )); then
+        reason="已开启；本机测不了端口监听（无 netlink / 无 /proc/net），以 GET /debug/vars 实读为准"
+      fi ;;
+  esac
+  emit "$(_kctl_stats_receipt "$enabled" "$ep" "$reason")" "ok"
+}
+
+cmd_server_stats() {
+  local act="${1:-status}"; shift || true
+  case "$act" in
+    enable)  _kctl_stats_enable "$@" ;;
+    disable) _kctl_stats_disable "$@" ;;
+    status)  _kctl_stats_status "$@" ;;
+    *) JSON=1; _json_fail UNSUPPORTED "server stats ${act:-?} 未实现（只有 enable|disable|status）" "null" 3 ;;
   esac
 }
 
@@ -4571,6 +4988,9 @@ case "$CMD" in
           set-endpoint) cmd_server_node_set_endpoint "$@" ;;
           *) JSON=1; _json_fail UNSUPPORTED "server node ${act:-?} 未实现" "null" 3 ;;
         esac ;;
+      # 用量接入开关：enable 写片段+冷校验+重启+复查端口；disable 只删自己
+      # 写的那一个文件；status 只读。回执形状见 R3 契约 §2.1。
+      stats) cmd_server_stats "$@" ;;
       *) JSON=1; _json_fail UNSUPPORTED "server ${sub:-?} 未实现" "null" 3 ;;
     esac ;;
   service) cmd_service "${1:-status}" ;;

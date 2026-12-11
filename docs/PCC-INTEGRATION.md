@@ -60,6 +60,7 @@ PCC (kernelcli)
 | `kctl.sh server node remove --id\|--name <tag> --json` | 删节点 | `id`、`deleted`、`log_tail` |
 | `kctl.sh server node export [--name <tag>] --json` | 导出节点骨架（**不含凭据**） | `nodes[{name,protocol,port,config}]`、`unreadable[]`、`secrets_included:false` |
 | `kctl.sh server config validate --json` | 只读校验（`xray run -test`） | `valid`、`config`、`kernel_bin`、`output_tail`、`fragments[]`、`file` |
+| `kctl.sh server stats enable\|disable\|status --json` | 用量接入开关（**默认关闭**）；写/删 `conf/90-api.json` + 冷校验 + 重启 + 复查端口 | `enabled`、`endpoint`、`granularity`、`format`、`secret_file`、`config_ref`、`reason`（见 §13） |
 | `kctl.sh service [status\|start\|stop\|restart] --json` | 本项目单元控制 | `unit`、`active`/`enabled` 或 `action`、`done` |
 | `kctl.sh client list / import / remove / check / apply --json` | 客户端侧（需真实客户端前缀） | 见 `COMMAND` 头注释；`import` 支持 `--url --name --prefix --source-id --dry-run` |
 
@@ -79,7 +80,7 @@ PCC (kernelcli)
 | 2 | `INVALID_ARGUMENT` | 缺值/类型/白名单不通过/多个未知参数 | ✅ |
 | 3 | `UNSUPPORTED` | 子命令未实现、缺组件（`conf/`、`mknode.sh`、`node.sh`、内核）、角色判不了 | ✅ |
 | 4 | `NOT_FOUND` | `export --name` 找不到该片段 | ✅（**另见下方偏差**） |
-| 5 | `CONFLICT` | 契约保留：端口/tag 冲突 | ❌ 本版本无路径发出 |
+| 5 | `CONFLICT` | 契约保留：端口/tag 冲突 | ✅ `server stats`：19001 已被别人占用 / `90-api.json` 是别人写的（不覆盖、不删除） |
 | 6 | `PERMISSION_DENIED` | 契约保留：权限不足 | ❌ 本版本无路径发出（**另见偏差**） |
 | 7 | `DEPENDENCY_MISSING` | 找不到安装根（`XRAY_ROOT` 也不对） | ✅ |
 | 8 | `TIMEOUT` | 契约保留：超时 | ❌ 本版本无路径发出（**另见偏差**） |
@@ -102,6 +103,7 @@ PCC (kernelcli)
 | `server.node.remove` | **`conf/node.sh` 存在** | 缺 → `supported:false` + `reason:"缺少 conf/node.sh（删除入口）"` |
 | `server.config.validate` | `conf/` 存在 **且** 找到 `xray` 二进制（`XRAY_BIN` → `$XRAY_BASE/xrayls` → `$XRAY_BASE/bin/xray` → `$ROOT/bin/xray` → `/usr/local/bin/xray` → `/usr/bin/xray` → PATH） | 无内核 → `supported:false` + `reason`（不是"配置坏了"） |
 | `server.node.export` | 只需 `conf/` 存在（纯读片段，不需要内核） | 缺 `conf/` → `supported:false` |
+| `server.stats` | `conf/` 存在 **且** 找得到 `xray` 二进制（写入后要跑 `xray run -test`）；**不要求** systemd 单元 | 缺 `conf/` 或内核 → `supported:false` + `reason`（`default:"off"`） |
 | `service.control` | 恒 `true`（角色判不了时命令自身返回 3） | — |
 | `server.nodes` | `conf/` 存在 | 无 `conf/lib/nodes.py` → 降级只读解析，`degraded:true` |
 | `client.*` | `XBD_BIN` 可执行 **且** `CLIENT_PREFIX/nodes` 存在 | 缺任一 → 全部 `false` |
@@ -186,6 +188,19 @@ privateKey、证书私钥）从头到尾没被读，所以结构上不可能泄�
 - 没装/没内核/没片段 → `UNSUPPORTED`/3，`data.installed:false` 或
   `output_tail` 写原因。**空 `conf/` 不报"配置无效"**，否则调用方会以为自己
   写错了配置。
+
+`server stats`（契约 §2.1 的形状，**只有这 7 个键**）：
+
+```json
+{"ok":true,"code":"OK","message":"已开启并重启 xrayls：…","data":{
+  "enabled":true,"endpoint":"http://127.0.0.1:19001",
+  "granularity":"per-inbound","format":"xray-debug-vars",
+  "secret_file":null,"config_ref":"/root/catmi/xray/conf/90-api.json",
+  "reason":""}}
+```
+
+`enabled:false` 时 `endpoint:null`，`reason` 说明原因（没开 / 片段不是本开关写的 /
+端口没在听）。详细口径见 §13。
 
 ## 7. PCC 怎么调
 
@@ -341,6 +356,14 @@ XRAY_BASE=/tmp/xr-verify bash /root/catmi/xray/kctl.sh server node create \
 
 # 5) 删节点（精简安装会如实回 UNSUPPORTED/3 + 缺 conf/node.sh）
 bash /root/catmi/xray/kctl.sh server node remove --name x-vless01-REALITY --json
+
+# 6) 用量接入（默认关闭；开了会写 conf/90-api.json 并重启 xrayls 一次）
+bash /root/catmi/xray/kctl.sh server stats status --json
+bash /root/catmi/xray/kctl.sh server stats enable --json
+ss -lnt | grep 19001                       # 必须在听，且只能是 127.0.0.1
+curl -s http://127.0.0.1:19001/debug/vars | python3 -c \
+  'import json,sys;print(json.load(sys.stdin)["stats"]["inbound"])'
+bash /root/catmi/xray/kctl.sh server stats disable --json
 ```
 
 若 `kctl.sh` 不存在（老机器）：先 `bash install.sh update-panel` 让它落地。
@@ -509,3 +532,72 @@ bash /root/catmi/xray/kctl.sh server node remove --name x-vless01-REALITY --json
 
 自测：`bash tools/check_fallback_local.sh`（不联网：真生成器 + 临时安装根 +
 本机 `xray run -test`，覆盖 3 条合法数组与 6 类非法/互斥用例）。
+
+## 13. 用量接入：`server stats`（R3-B1，**默认关闭**）
+
+面板对 xray 显示「未接入：xray 未开 api/stats（需追加 api+stats 配置并重启一次）」
+是**事实**，但过去没人替用户做那一步。现在它变成一个开关：
+
+```bash
+kctl.sh server stats status  --json   # 只读
+kctl.sh server stats enable  --json   # 写片段 + 冷校验 + 重启 + 复查端口（失败删文件回滚）
+kctl.sh server stats disable --json   # 只删自己写的 conf/90-api.json + 重启校验（幂等）
+```
+
+读数：`GET http://127.0.0.1:19001/debug/vars` → `.stats.inbound["<tag>"]
+["uplink"|"downlink"]`（累计字节，per-inbound = 每个入站/节点一份）。
+单位是**字节**，不是速率。
+
+### 13.1 写什么、写在哪
+
+只写一个独立片段 `conf/90-api.json`（**不改** `00-base.json`，不碰任何节点片段）：
+
+| 键 | 值 | 为什么 |
+|---|---|---|
+| `api` | `tag:"api"`, `services:["StatsService","HandlerService"]` | 统计服务 + 控制面 |
+| `stats` | `{}` | 启用量化 |
+| `policy.system` | `statsInboundUplink/Downlink:true` | 按入站记上下行 |
+| `policy.levels."0"` | `statsUserUplink/Downlink/Online:true` | 按用户记（限制见 13.4） |
+| `metrics` | `listen:"127.0.0.1:19001"` | 提供 `GET /debug/vars`，**PCC 读这个** |
+| `inbounds[0]` | `dokodemo-door`, `tag:"api"`, `127.0.0.1:19011` | gRPC 控制面（`xray api …`） |
+
+**没有 `routing` 键**：confdir 是 Override 语义，`tools/check_routing_single.sh`
+是硬闸门 —— 本片段一旦带 routing，会把整机分流规则**整份替换**掉。
+
+### 13.2 为什么 19001 和 19011 是两个端口（RN 实测，不是设计洁癖）
+
+`dokodemo-door` 只把 TCP 转给内核内部 API，**它本身不是 HTTP 服务**：
+
+```text
+$ curl -s -m 3 -o /dev/null -w '%{http_code}\n' http://127.0.0.1:19001/debug/vars
+000                                  # api 入站只认 gRPC
+$ tail -1 xray.log
+… accepted tcp:127.0.0.1:19001       # 是"转发"，不是"响应"
+```
+
+`/debug/vars` 由 `metrics.listen` 提供，所以**读数端口 = metrics = 19001**
+（= 回执里的 `endpoint`），gRPC 控制面（`xray api statsquery/statsonline/…`）
+放 19011。两个 listener 抢同一个端口时 `xray run -test` 仍回
+`Configuration OK.`（测试不 bind），到运行时必有一个起不来 —— 所以 `enable`
+在重启后**必须**真的复核 `127.0.0.1:19001` 在听，不能只信 `-test`。
+
+> 与 R3 契约 §2.2 的字面差异：契约把 dokodemo 入站也写在 19001。上面这条实测
+> 说明两者不可能同端口，故取舍是「PCC 真正读的口径优先」——19001 给 metrics
+> （走 HTTP，读 `/debug/vars`），19011 给 gRPC。
+
+### 13.3 默认关闭的证明
+
+不 enable 时 conf 目录**逐字节不变**：
+`bash tools/check_stats_switch.sh` 在假安装根里用 sha256 前后对比（`status`、
+两次 `disable`、以及失败回滚后都必须与基线完全一致）。RN 真机的 sha256 对比
+原文见 `handoff/verify-2026-12-12/R3-B1-xray-stats.md`。
+
+### 13.4 已知限制（不许包装）
+
+- `xray api statsonline`（在线用户数）**在回环来源下恒 0**：内核忽略
+  `127.0.0.1` 来源（`user>>>email>>>online not found`）。在线判定建议用
+  `inbound>>>tag>>>traffic>>>uplink` 的**增量** + 其它内核的连接列表。
+- 粒度是 **per-inbound**，不是 per-client：同一入站里多个 `clients[]` 共享一份
+  计数（要分用户得给 client 配 email，且仍受上一条限制）。
+- 片段是**开关态**：它不会被 `kctl` 的建节点流程重写/覆盖（两者写不同文件），
+  但手工删掉它等于关掉统计。
