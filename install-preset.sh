@@ -366,7 +366,8 @@ PY
   if [[ "$_rc" -ne 0 ]]; then
     _msg="$(python3 -c 'import json,sys;d=json.loads(sys.argv[1]);print(d.get("message") or "nginx 卸载失败")' "$_r")"
     log "$(cat "$WORK/nginx.err" 2>/dev/null)"
-    _fail "$_rc" NEED_MANUAL "$_msg"
+    _code="$(case "$_rc" in 3) echo UNSUPPORTED;; 4) echo CONFLICT;; 6) echo NEED_MANUAL;; 2) echo INVALID_ARGUMENT;; *) echo INTERNAL;; esac)"
+    _fail "$_rc" "$_code" "$_msg"
   fi
   _finish 1 OK "cdn removed" 0
 fi
