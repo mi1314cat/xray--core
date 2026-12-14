@@ -678,6 +678,11 @@ if (( _created > 0 )); then
 fi
 
 # ---------------------------------------------------------------- CDN
+# 一个节点都没成功时不要再去找 nginx：那只会把真实的建节点错误盖成
+# 一条"deploy.py 无输出"，让调用方更难定位。
+if [[ "$CDN_MODE" == "nginx" && ! -s "$WORK/nodes.jsonl" ]]; then
+  _finish 0 INTERNAL "没有成功创建/复用的节点，跳过 nginx" 1
+fi
 if [[ "$CDN_MODE" == "off" ]]; then
   printf '%s' '{"mode":"off","applied":false,"reason":""}' >"$WORK/cdn.json"
 elif [[ "$CDN_MODE" == "argo" ]]; then
