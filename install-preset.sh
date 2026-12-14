@@ -293,6 +293,12 @@ for _k in "${!CLI[@]}"; do
 done
 DRY=0; [[ "${CLI[DRY_RUN]:-0}" == "1" ]] && DRY=1
 
+# 优先级不只是"后写覆盖同名变量"：CLI 给了 --preset，就不该被 -f 里的
+# PROTO 反过来顶掉；CLI 给了 --proto，也不该被 -f 里的 PRESET 顶掉。
+# 两个都显式给且互相矛盾时，下面的预设解析会报 2（不替用户猜）。
+if [[ -n "${CLI[PRESET]:-}" && -z "${CLI[PROTO]:-}" ]]; then PROTO=""; fi
+if [[ -n "${CLI[PROTO]:-}" && -z "${CLI[PRESET]:-}" ]]; then PRESET=""; fi
+
 # ---------------------------------------------------------------- 校验
 TIER="$(printf '%s' "$TIER" | tr 'A-Z' 'a-z')"
 CDN_MODE="$(printf '%s' "$CDN_MODE" | tr 'A-Z' 'a-z')"
