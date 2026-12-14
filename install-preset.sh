@@ -1,0 +1,682 @@
+#!/usr/bin/env bash
+# ============================================================
+# install-preset.sh — 无交互预设安装（PCC / 终端 / CI 一条命令）
+#
+# 契约：handoff/_tasks/20261214-pcc-presets/output/CONTRACT-install-preset.md
+#
+# 三条铁律：
+#   1. **不自己拼内核 JSON**：建节点一律转调 kctl.sh server node create
+#      （它再转 conf/mknode.sh + deploy.py），本脚本只做默认值/参数/编排/回执。
+#   2. **幂等**：同 tag 已存在 → 默认复用凭据（reused:true），不重新生成；
+#      只有 --on-exist recreate / --force 才备份后删了重建。
+#   3. **不接管系统**：不装包、不改 iptables / ~/.bashrc；--cdn 只做契约 §9
+#      允许的 nginx 托管片段（经 conf/lib/nginx_apply.py），argo 只记录意图。
+#
+# 优先级：命令行 > -f FILE > presets/defaults.conf > 脚本内建默认。
+# 退出码：0 成功 / 2 参数错 / 3 不支持（缺依赖/内核未装/没有 nginx）
+#         / 4 冲突（端口/重名/server_name） / 6 需要人工（证书/域名/nginx -t）
+#         / 1 内部错。**不许失败却退 0**。
+#
+# 用法：bash install-preset.sh --help
+# ============================================================
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+KCTL="$HERE/kctl.sh"
+DEFAULTS="$HERE/presets/defaults.conf"
+PROJECT="xray"
+SCHEMA=1
+
+# --json 必须在任何错误之前知道：否则早期失败会走人类分支，调用方拿不到 JSON
+JSON=0
+for _a in "$@"; do [[ "$_a" == "--json" ]] && JSON=1; done
+
+WORK="$(mktemp -d -t install-preset.XXXXXX)" || {
+  echo "无法创建临时目录" >&2; exit 1; }
+trap 'rm -rf "$WORK"' EXIT
+: >"$WORK/nodes.jsonl"
+: >"$WORK/errors.jsonl"
+: >"$WORK/warnings.jsonl"
+
+log()  { printf '%s\n' "$*" >&2; }
+logf() { printf "$@" >&2; }
+
+# ---------------------------------------------------------------- JSON 回执
+_emit_env() {
+  # 从 WORK 目录拼一封契约 §4 的信封；$1=ok(0/1) $2=code $3=message
+  python3 - "$1" "$2" "$3" "$WORK" <<'PY'
+import json, os, sys
+ok = sys.argv[1] == "1"; code = sys.argv[2]; msg = sys.argv[3]; work = sys.argv[4]
+
+def lines(name):
+    p = os.path.join(work, name)
+    out = []
+    if os.path.isfile(p):
+        for ln in open(p, encoding="utf-8"):
+            ln = ln.strip()
+            if ln:
+                try:
+                    out.append(json.loads(ln))
+                except Exception:
+                    pass
+    return out
+
+nodes = lines("nodes.jsonl")
+errs = lines("errors.jsonl")
+warns = lines("warnings.jsonl")
+cdn = None
+p = os.path.join(work, "cdn.json")
+if os.path.isfile(p):
+    try:
+        cdn = json.load(open(p, encoding="utf-8"))
+    except Exception:
+        cdn = None
+data = {
+    "project": "xray",
+    "preset": os.environ.get("P_PRESET", ""),
+    "tier": os.environ.get("P_TIER", ""),
+    "dry_run": os.environ.get("P_DRY", "0") == "1",
+    "nodes": nodes,
+    "count": len(nodes),
+    "service": os.environ.get("P_SERVICE", "unchanged"),
+    "cdn": cdn,
+}
+if errs:
+    data["failed"] = errs
+if warns:
+    data["warnings"] = warns
+doc = {"ok": ok, "code": code, "message": msg, "data": data,
+       "meta": {"schema": 1, "project": "xray"}}
+sys.stdout.write(json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n")
+PY
+}
+
+_human_emit() { # <ok> <code> <msg>
+  python3 - "$1" "$2" "$3" "$WORK" <<'PY'
+import json, os, sys
+ok = sys.argv[1] == "1"; code = sys.argv[2]; msg = sys.argv[3]; work = sys.argv[4]
+def lines(name):
+    p = os.path.join(work, name)
+    out = []
+    if os.path.isfile(p):
+        for ln in open(p, encoding="utf-8"):
+            ln = ln.strip()
+            if ln:
+                try: out.append(json.loads(ln))
+                except Exception: pass
+    return out
+print(("OK" if ok else "ERROR") + f"[{code}]: {msg}")
+for n in lines("nodes.jsonl"):
+    print(f"  {n.get('tag')}  {n.get('proto')}:{n.get('port')}  "
+          f"{n.get('transport')}/{n.get('security')}  "
+          f"{'reused' if n.get('reused') else 'created'}  {n.get('config','')}")
+for e in lines("errors.jsonl"):
+    print(f"  FAILED {e.get('tag','')}: {e.get('err','')}")
+for w in lines("warnings.jsonl"):
+    print(f"  WARN: {w.get('message','')}")
+p = os.path.join(work, "cdn.json")
+if os.path.isfile(p):
+    c = json.load(open(p, encoding="utf-8"))
+    print(f"  cdn={c.get('mode')} applied={c.get('applied')} "
+          f"upstream={c.get('upstream','')} snippet={c.get('snippet','')}")
+PY
+}
+
+_finish() { # <ok> <code> <msg> <exit>
+  if [[ "$JSON" == "1" ]]; then _emit_env "$1" "$2" "$3"; else _human_emit "$1" "$2" "$3"; fi
+  exit "$4"
+}
+
+_fail() { # <exit> <code> <msg>
+  log "[错误] $3"
+  _finish 0 "$2" "$3" "$1"
+}
+
+# 单条失败（批量时继续跑其它的，最后统一非 0）
+_add_error() { # <tag> <message> [code]
+  python3 - "$1" "$2" "${3:-INTERNAL}" >>"$WORK/errors.jsonl" <<'PY'
+import json, sys
+print(json.dumps({"tag": sys.argv[1], "err": sys.argv[2],
+                  "code": sys.argv[3], "ok": False}, ensure_ascii=False))
+PY
+}
+
+_add_warning() { # <field> <message> [reason]
+  python3 - "$1" "$2" "${3:-}" >>"$WORK/warnings.jsonl" <<'PY'
+import json, sys
+print(json.dumps({"field": sys.argv[1], "message": sys.argv[2],
+                  "reason": sys.argv[3]}, ensure_ascii=False))
+PY
+}
+
+# ---------------------------------------------------------------- 默认值
+# 内建预设名 → 内核预置序号。名字是契约 §2 的"脚本内建的那一套"；
+# 序号必须与 conf/lib/preset.sh 的 X_PRESETS 对齐（测试会拿 schema 对拍）。
+_preset_map() { # <name> -> "proto kidx security"
+  case "$1" in
+    vless-reality)        printf 'vless 2 reality' ;;
+    vless-reality-pq)     printf 'vless 1 reality' ;;
+    vless-xhttp-tls)      printf 'vless 4 tls' ;;
+    vless-xhttp-tls-ech)  printf 'vless 5 tls' ;;
+    vless-xhttp-reality)  printf 'vless 6 reality' ;;
+    trojan-reality)       printf 'trojan 1 reality' ;;
+    vmess-xhttp-tls)      printf 'vmess 1 tls' ;;
+    shadowsocks-reality)  printf 'shadowsocks 1 reality' ;;
+    hysteria2)            printf 'hysteria2 1 tls' ;;
+    socks)                printf 'socks 1 none' ;;
+    http)                 printf 'http 1 none' ;;
+    vless)                printf 'vless 1 reality' ;;
+    trojan)               printf 'trojan 1 reality' ;;
+    vmess)                printf 'vmess 1 tls' ;;
+    shadowsocks)          printf 'shadowsocks 1 reality' ;;
+    *) return 1 ;;
+  esac
+}
+
+# 先放内建默认（最低优先级）
+PRESET="vless-reality"
+PROTO=""
+TIER="loopback"
+PORT=""
+DOMAIN=""
+TAG_PREFIX="pcc"
+COUNT="1"
+CDN_MODE="off"
+ON_EXIST="reuse"
+
+_apply_conf() { # <file>；只认大写 KV + 注释，绝不 source（不执行别人的命令）
+  local f="$1" line k v n=0
+  [[ -f "$f" ]] || { log "[警告] 默认值文件不存在，跳过: $f"; return 0; }
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    n=$((n + 1))
+    line="${line%$'\r'}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    if [[ ! "$line" =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]]; then
+      log "[警告] $f:$n 不是大写的 KV 赋值，已忽略"
+      continue
+    fi
+    k="${BASH_REMATCH[1]}"; v="${BASH_REMATCH[2]}"
+    # 去掉成对引号（允许 PRESET="vless-reality" 这种写法）
+    if [[ ${#v} -ge 2 ]]; then
+      if [[ "${v:0:1}" == '"' && "${v: -1}" == '"' ]]; then v="${v:1:${#v}-2}";
+      elif [[ "${v:0:1}" == "'" && "${v: -1}" == "'" ]]; then v="${v:1:${#v}-2}"; fi
+    fi
+    case "$k" in
+      PRESET|PROTO|TIER|PORT|DOMAIN|TAG_PREFIX|COUNT|CDN_MODE|ON_EXIST)
+        printf -v "$k" '%s' "$v" ;;
+      *) log "[警告] $f:$n 未知键 $k（只认 PRESET/PROTO/TIER/PORT/DOMAIN/TAG_PREFIX/COUNT/CDN_MODE/ON_EXIST）" ;;
+    esac
+  done <"$f"
+}
+
+_usage() {
+  cat <<'USAGE'
+用法: install-preset.sh [-f FILE] [--preset NAME] [--proto P] [--port N]
+                        [--domain D] [--tag-prefix S] [--tier loopback|public]
+                        [--count N] [--cdn off|nginx|argo]
+                        [--on-exist reuse|recreate] [--cdn-remove SLUG]
+                        [--dry-run] [--json] [--force] [-h|--help]
+
+  -f FILE            额外的默认值文件（覆盖 presets/defaults.conf）
+  --preset NAME      内建预设名（vless-reality / vless-xhttp-tls / socks / http …）
+  --proto P          协议（与 PRESET 同协议；只给 PROTO 时用该协议第 1 档）
+  --port N           监听端口；留空自动挑空闲端口
+  --domain D         TLS/nginx 档的域名
+  --tag-prefix S     节点名前缀（默认 pcc）
+  --tier loopback|public
+                     loopback = 127.0.0.1（默认，安全）；public = 0.0.0.0
+  --count N          一次建几个（默认 1；tag 会自动加 -1/-2…）
+  --cdn off|nginx|argo
+                     off=只建节点；nginx=额外插入 pcc-<slug>.conf 并 reload；
+                     argo=只把节点摆成回源形态，隧道由 PCC 负责
+  --on-exist reuse|recreate
+                     同 tag 已存在时复用凭据（默认）或备份后删了重建
+  --cdn-remove SLUG  只删除带 `# pcc-managed: <slug>` 标记的 nginx 片段
+  --dry-run          只打印会做什么，不建/不改/不重启
+  --json             stdout 只有一个 JSON 信封；日志走 stderr
+  --force            等价于 --on-exist recreate
+  -h, --help         本帮助
+
+预设名：vless-reality / vless-reality-pq / vless-xhttp-tls /
+        vless-xhttp-tls-ech / vless-xhttp-reality / trojan-reality /
+        vmess-xhttp-tls / shadowsocks-reality / hysteria2 / socks / http
+
+退出码：0 成功 / 2 参数错 / 3 不支持 / 4 冲突 / 6 需要人工 / 1 内部错
+USAGE
+}
+
+# ---------------------------------------------------------------- 参数
+CONF_FILES=()
+declare -A CLI=()
+CDN_REMOVE=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -f) [[ $# -ge 2 ]] || _fail 2 INVALID_ARGUMENT "-f 需要一个文件"
+        CONF_FILES+=("$2"); shift 2 ;;
+    --preset) [[ $# -ge 2 ]] || _fail 2 INVALID_ARGUMENT "--preset 需要一个值"
+        CLI[PRESET]="$2"; shift 2 ;;
+    --proto) [[ $# -ge 2 ]] || _fail 2 INVALID_ARGUMENT "--proto 需要一个值"
+        CLI[PROTO]="$2"; shift 2 ;;
+    --port) [[ $# -ge 2 ]] || _fail 2 INVALID_ARGUMENT "--port 需要一个值"
+        CLI[PORT]="$2"; shift 2 ;;
+    --domain) [[ $# -ge 2 ]] || _fail 2 INVALID_ARGUMENT "--domain 需要一个值"
+        CLI[DOMAIN]="$2"; shift 2 ;;
+    --tag-prefix) [[ $# -ge 2 ]] || _fail 2 INVALID_ARGUMENT "--tag-prefix 需要一个值"
+        CLI[TAG_PREFIX]="$2"; shift 2 ;;
+    --tier) [[ $# -ge 2 ]] || _fail 2 INVALID_ARGUMENT "--tier 需要一个值"
+        CLI[TIER]="$2"; shift 2 ;;
+    --count) [[ $# -ge 2 ]] || _fail 2 INVALID_ARGUMENT "--count 需要一个值"
+        CLI[COUNT]="$2"; shift 2 ;;
+    --cdn) [[ $# -ge 2 ]] || _fail 2 INVALID_ARGUMENT "--cdn 需要一个值"
+        CLI[CDN_MODE]="$2"; shift 2 ;;
+    --on-exist) [[ $# -ge 2 ]] || _fail 2 INVALID_ARGUMENT "--on-exist 需要一个值"
+        CLI[ON_EXIST]="$2"; shift 2 ;;
+    --cdn-remove) [[ $# -ge 2 ]] || _fail 2 INVALID_ARGUMENT "--cdn-remove 需要一个值"
+        CDN_REMOVE="$2"; shift 2 ;;
+    --force) CLI[ON_EXIST]="recreate"; shift ;;
+    --dry-run) CLI[DRY_RUN]="1"; shift ;;
+    --json) JSON=1; shift ;;
+    -h|--help) _usage; exit 0 ;;
+    *)
+      # 契约：未知参数退 2，stderr 一行 `unknown arg: --xxx`，不许静默忽略
+      printf 'unknown arg: %s\n' "$1" >&2
+      _finish 0 INVALID_ARGUMENT "unknown arg: $1" 2 ;;
+  esac
+done
+
+# 优先级：内建默认 → presets/defaults.conf → -f → CLI
+_apply_conf "$DEFAULTS"
+for _f in ${CONF_FILES[@]+"${CONF_FILES[@]}"}; do _apply_conf "$_f"; done
+for _k in "${!CLI[@]}"; do
+  [[ "$_k" == "DRY_RUN" ]] && continue
+  printf -v "$_k" '%s' "${CLI[$_k]}"
+done
+DRY=0; [[ "${CLI[DRY_RUN]:-0}" == "1" ]] && DRY=1
+
+# ---------------------------------------------------------------- 校验
+TIER="$(printf '%s' "$TIER" | tr 'A-Z' 'a-z')"
+CDN_MODE="$(printf '%s' "$CDN_MODE" | tr 'A-Z' 'a-z')"
+ON_EXIST="$(printf '%s' "$ON_EXIST" | tr 'A-Z' 'a-z')"
+
+case "$TIER" in loopback|public) ;; *)
+  _fail 2 INVALID_ARGUMENT "--tier 只能是 loopback 或 public: $TIER" ;; esac
+case "$CDN_MODE" in off|nginx|argo) ;; *)
+  _fail 2 INVALID_ARGUMENT "--cdn 只能是 off / nginx / argo: $CDN_MODE" ;; esac
+if [[ "$CDN_MODE" == "nginx" ]]; then
+  _fail 3 UNSUPPORTED "--cdn nginx 的接线（nginx_apply.py）在下一个提交落地；本次先支持 off / argo"
+fi
+case "$ON_EXIST" in reuse|recreate) ;; *)
+  _fail 2 INVALID_ARGUMENT "--on-exist 只能是 reuse 或 recreate: $ON_EXIST" ;; esac
+[[ "$COUNT" =~ ^[0-9]+$ ]] && (( 10#$COUNT >= 1 )) || \
+  _fail 2 INVALID_ARGUMENT "--count 必须是正整数: $COUNT"
+[[ -z "$PORT" || ( "$PORT" =~ ^[0-9]+$ && 10#$PORT -ge 1 && 10#$PORT -le 65535 ) ]] || \
+  _fail 2 INVALID_ARGUMENT "--port 必须在 1-65535: $PORT"
+[[ "$TAG_PREFIX" =~ ^[A-Za-z0-9._-]+$ ]] || \
+  _fail 2 INVALID_ARGUMENT "--tag-prefix 只允许字母数字 . _ -: $TAG_PREFIX"
+
+# 预设解析
+if [[ -z "$PRESET" ]]; then
+  if [[ -n "$PROTO" ]]; then PRESET="$PROTO"; else PRESET="vless-reality"; fi
+fi
+if ! _pm="$(_preset_map "$PRESET")"; then
+  _fail 2 INVALID_ARGUMENT "未知预设: $PRESET（见 --help）"
+fi
+read -r P_PROTO P_KIDX P_SEC <<<"$_pm"
+if [[ -n "$PROTO" && "$PROTO" != "$P_PROTO" ]]; then
+  _fail 2 INVALID_ARGUMENT "预设 $PRESET 属于 $P_PROTO，与 --proto $PROTO 冲突"
+fi
+PROTO="$P_PROTO"
+
+# CDN 模式对档位/域名的硬要求
+EFF_TIER="$TIER"
+KCTL_TIER="loopback"
+if [[ "$CDN_MODE" == "nginx" || "$CDN_MODE" == "argo" ]]; then
+  EFF_TIER="loopback"
+  if [[ "$TIER" == "public" ]]; then
+    log "[警告] --cdn $CDN_MODE 需要回源到 127.0.0.1，已忽略 public 档"
+  fi
+fi
+if [[ "$CDN_MODE" == "nginx" ]]; then
+  [[ -n "$DOMAIN" ]] || _fail 6 NEED_MANUAL "--cdn nginx 需要 --domain（nginx 的 server_name）"
+fi
+if [[ "$P_SEC" == "tls" && "$CDN_MODE" != "nginx" && -z "$DOMAIN" ]]; then
+  _fail 6 NEED_MANUAL "预设 $PRESET 是 TLS 档，需要 --domain（证书/站点都按它配）"
+fi
+case "$EFF_TIER" in
+  public) KCTL_TIER="cdn" ;;
+  loopback)
+    if [[ "$CDN_MODE" == "nginx" ]]; then KCTL_TIER="nginx"; else KCTL_TIER="loopback"; fi ;;
+esac
+
+export P_PRESET="$PRESET" P_TIER="$EFF_TIER" P_DRY="$DRY"
+
+# ---------------------------------------------------------------- --cdn-remove
+if [[ -n "$CDN_REMOVE" ]]; then
+  _dp="$HERE/conf/lib/deploy.py"
+  [[ -f "$_dp" ]] || _fail 3 UNSUPPORTED "缺少 conf/lib/deploy.py（服务端组件未安装？）"
+  _args=(--remove-plan "$CDN_REMOVE")
+  [[ "$DRY" == "1" ]] && _args+=(--plan-dry-run)
+  if _r="$(python3 "$_dp" "${_args[@]}" 2>"$WORK/nginx.err")"; then _rc=0; else _rc=$?; fi
+  [[ -n "$_r" ]] || _r='{"ok":false,"code":"INTERNAL","message":"deploy.py 无输出"}'
+  python3 - "$_r" "$WORK" "$JSON" <<'PY'
+import json, sys
+r = json.loads(sys.argv[1]); work = sys.argv[2]
+json.dump(r, open(work + "/cdn.json", "w", encoding="utf-8"), ensure_ascii=False)
+PY
+  if [[ "$_rc" -ne 0 ]]; then
+    _msg="$(python3 -c 'import json,sys;d=json.loads(sys.argv[1]);print(d.get("message") or "nginx 卸载失败")' "$_r")"
+    log "$(cat "$WORK/nginx.err" 2>/dev/null)"
+    _fail "$_rc" NEED_MANUAL "$_msg"
+  fi
+  _finish 1 OK "cdn removed" 0
+fi
+
+# ---------------------------------------------------------------- kctl 调用
+KOUT=""; KRC=0
+_run_kctl() {
+  : >"$WORK/kctl.err"
+  KOUT="$(bash "$KCTL" "$@" 2>"$WORK/kctl.err")"; KRC=$?
+  return "$KRC"
+}
+_kexpr() { # <python expr on d>
+  python3 - "$KOUT" "$1" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    print("")
+    raise SystemExit(0)
+print(eval(sys.argv[2], {"json": json, "d": d}))
+PY
+}
+_kcode() { _kexpr 'd.get("code") or ""'; }
+_kmsg()  { _kexpr 'd.get("message") or ""'; }
+
+_kfail_map() { # <rc> -> 契约退出码
+  case "$1" in
+    2) printf '2' ;; 3) printf '3' ;; 4) printf '4' ;; 6) printf '6' ;; *) printf '1' ;;
+  esac
+}
+
+_free_port() {
+  python3 - <<'PY'
+import socket
+s = socket.socket(); s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1]); s.close()
+PY
+}
+
+# 现有节点：tag -> {protocol,port,file}
+_run_kctl server nodes --json || \
+  _fail "$(_kfail_map "$KRC")" "$(_kcode || echo UNSUPPORTED)" \
+        "读取现有节点失败：$(tail -2 "$WORK/kctl.err" 2>/dev/null | tr '\n' ' ')"
+python3 - "$KOUT" >"$WORK/existing.json" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+out = {}
+for n in ((d.get("data") or {}).get("nodes") or []):
+    tag = n.get("tag") or n.get("id")
+    if tag:
+        out[tag] = n
+print(json.dumps(out, ensure_ascii=False))
+PY
+
+_tag_exists() { # <tag>
+  python3 - "$WORK/existing.json" "$1" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+raise SystemExit(0 if sys.argv[2] in d else 1)
+PY
+}
+
+_existing_port() { # <tag>
+  python3 - "$WORK/existing.json" "$1" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+print((d.get(sys.argv[2]) or {}).get("port") or "")
+PY
+}
+CONF_DIR="${XRAY_CONF_DIR:-${XRAY_BASE:-$HERE}/conf}"
+_existing_cfg() { # <tag>
+  # kctl server nodes 的 file 只有 basename；片段口径固定是 <conf>/<tag>.json
+  printf '%s/%s.json' "$CONF_DIR" "$1"
+}
+
+# 从片段读回 transport/security/enc/path（不信任任何"想要值"）
+_node_info() { # <tag> <cfg> <reused 0/1> <port> -> nodes.jsonl
+  python3 - "$1" "$2" "$3" "$4" >>"$WORK/nodes.jsonl" <<'PY'
+import json, os, sys
+tag, cfg, reused, port = sys.argv[1:5]
+transport, security, enc, path = "tcp", "none", False, "/"
+if cfg and os.path.isfile(cfg):
+    try:
+        doc = json.load(open(cfg, encoding="utf-8"))
+        ibs = [x for x in (doc.get("inbounds") or [])
+               if isinstance(x, dict) and not str(x.get("tag") or "").endswith("-front")]
+        ib = ibs[0] if ibs else {}
+        ss = ib.get("streamSettings") or {}
+        transport = ss.get("network") or "tcp"
+        security = ss.get("security") or "none"
+        dec = (ib.get("settings") or {}).get("decryption")
+        enc = bool(dec and dec != "none")
+        for k in ("xhttpSettings", "wsSettings", "httpupgradeSettings", "grpcSettings"):
+            p = (ss.get(k) or {}).get("path")
+            if p:
+                path = p if str(p).startswith("/") else "/" + str(p)
+                break
+    except Exception:
+        pass
+print(json.dumps({"tag": tag, "proto": "", "port": int(port) if str(port).isdigit() else port,
+                  "transport": transport, "security": security, "enc": bool(enc),
+                  "reused": reused == "1", "config": os.path.abspath(cfg) if cfg else "",
+                  "path": path}, ensure_ascii=False))
+PY
+}
+
+# ---------------------------------------------------------------- 计划
+declare -a TAGS=() ACTIONS=() PORTS=()
+_i=0
+while (( _i < 10#$COUNT )); do
+  _i=$((_i + 1))
+  if (( 10#$COUNT == 1 )); then _tag="$TAG_PREFIX-$PRESET"; else _tag="$TAG_PREFIX-$PRESET-$_i"; fi
+  TAGS+=("$_tag")
+  if _tag_exists "$_tag"; then
+    if [[ "$ON_EXIST" == "reuse" ]]; then
+      ACTIONS+=("reuse")
+      PORTS+=("$(_existing_port "$_tag")")
+    else
+      ACTIONS+=("recreate")
+      PORTS+=("$(if [[ -n "$PORT" ]]; then printf '%s' $((10#$PORT + _i - 1)); else _free_port; fi)")
+    fi
+  else
+    ACTIONS+=("create")
+    PORTS+=("$(if [[ -n "$PORT" ]]; then printf '%s' $((10#$PORT + _i - 1)); else _free_port; fi)")
+  fi
+done
+
+# ---------------------------------------------------------------- dry-run
+if [[ "$DRY" == "1" ]]; then
+  log "── dry-run：以下动作不会执行 ──"
+  if [[ "$CDN_MODE" == "argo" ]]; then
+    python3 - "${PORTS[0]}" >"$WORK/cdn.json" <<'PY'
+import json, sys
+print(json.dumps({"mode": "argo", "applied": False,
+                  "upstream": "127.0.0.1:%s" % sys.argv[1],
+                  "reason": "隧道与域名回写由 PCC 负责"}, ensure_ascii=False))
+PY
+  else
+    printf '%s' '{"mode":"off","applied":false,"reason":""}' >"$WORK/cdn.json"
+  fi
+  for _idx in "${!TAGS[@]}"; do
+    _tag="${TAGS[$_idx]}"; _act="${ACTIONS[$_idx]}"; _port="${PORTS[$_idx]}"
+    log "  [$_act] tag=$_tag proto=$PROTO port=$_port tier=$EFF_TIER"
+    python3 - "$_tag" "$PROTO" "$_port" "$_act" >>"$WORK/nodes.jsonl" <<'PY'
+import json, sys
+tag, proto, port, act = sys.argv[1:5]
+print(json.dumps({"tag": tag, "proto": proto,
+                  "port": int(port) if str(port).isdigit() else port,
+                  "transport": "", "security": "", "enc": False,
+                  "reused": act == "reuse", "config": "",
+                  "action": act}, ensure_ascii=False))
+PY
+  done
+  P_SERVICE="unchanged" _finish 1 OK "dry-run" 0
+fi
+
+# ---------------------------------------------------------------- 执行
+_created=0; _had_err=0
+for _idx in "${!TAGS[@]}"; do
+  _tag="${TAGS[$_idx]}"; _act="${ACTIONS[$_idx]}"; _port="${PORTS[$_idx]}"
+  if [[ "$_act" == "reuse" ]]; then
+    _cfg="$(_existing_cfg "$_tag")"
+    if [[ -z "$_cfg" || ! -f "$_cfg" ]]; then
+      # 台账有、片段不在 = 不能假装复用成功
+      _add_error "$_tag" "现有节点台账存在但片段文件不在：$_cfg" "INTERNAL"
+      _had_err=1; continue
+    fi
+    _node_info "$_tag" "$_cfg" 1 "$_port"
+    _proto="$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print((d.get("inbounds") or [{}])[0].get("protocol") or "")' "$_cfg" 2>/dev/null || true)"
+    python3 - "$WORK/nodes.jsonl" "$_tag" "$_proto" <<'PY'
+import json, sys
+p, tag, proto = sys.argv[1:4]
+lines = [json.loads(x) for x in open(p, encoding="utf-8") if x.strip()]
+lines[-1]["proto"] = proto
+open(p, "w", encoding="utf-8").write("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in lines))
+PY
+    continue
+  fi
+
+  if [[ "$_act" == "recreate" ]]; then
+    _cfg="$(_existing_cfg "$_tag")"
+    if [[ -n "$_cfg" && -f "$_cfg" ]]; then
+      _bd="/var/backups/pcc-xray/$(date -u +%Y%m%dT%H%M%SZ)-$$"
+      mkdir -p "$_bd" 2>/dev/null && cp -a "$_cfg" "$_bd/" 2>/dev/null || {
+        _add_error "$_tag" "重建前备份片段失败：$_cfg" "NEED_MANUAL"
+        _had_err=1; continue; }
+      log "  已备份旧片段: $_bd/$(basename "$_cfg")"
+    fi
+    _run_kctl server node remove --json --id "$_tag"
+    if [[ $KRC -ne 0 ]]; then
+      _add_error "$_tag" "删除旧节点失败：$(_kmsg || tail -1 "$WORK/kctl.err")" "$(_kcode || echo INTERNAL)"
+      _had_err=1; continue
+    fi
+  fi
+
+  _args=(server node create --json --no-reload --proto "$PROTO" --preset "$P_KIDX"
+         --tier "$KCTL_TIER" --tag "$_tag" --port "$_port")
+  [[ -n "$DOMAIN" ]] && _args+=(--domain "$DOMAIN")
+
+  _run_kctl "${_args[@]}"
+  if [[ $KRC -ne 0 ]]; then
+    _code="$(_kcode || echo INTERNAL)"; _msg="$(_kmsg || tail -1 "$WORK/kctl.err")"
+    _add_error "$_tag" "$_msg" "$_code"
+    _had_err=1
+    # 端口冲突：重试一次自动端口（只在我们自己挑了端口时）
+    if [[ "$_code" == "CONFLICT" && -z "$PORT" ]]; then
+      _p2="$(_free_port)"
+      _args[${#_args[@]}-1]="$_p2"
+      _run_kctl "${_args[@]}"
+      if [[ $KRC -eq 0 ]]; then
+        # 去掉刚追加的失败记录
+        python3 - "$WORK/errors.jsonl" <<'PY'
+import sys
+p = sys.argv[1]
+lines = [x for x in open(p, encoding="utf-8") if x.strip()]
+if lines: lines = lines[:-1]
+open(p, "w", encoding="utf-8").writelines(lines)
+PY
+        _port="$_p2"
+      fi
+    fi
+    [[ $KRC -ne 0 ]] && continue
+  fi
+  _cfg="$(_kexpr '((d.get("data") or {}).get("config")) or ""')"
+  _port="$(python3 -c 'import json,sys;d=json.load(sys.stdin);print(((d.get("data") or {}).get("effective") or {}).get("port") or (d.get("data") or {}).get("port") or "")' <<<"$KOUT" 2>/dev/null || printf '%s' "$_port")"
+  [[ -z "$_cfg" || ! -f "$_cfg" ]] && {
+    _add_error "$_tag" "kctl 报成功但片段不存在：$_cfg" "INTERNAL"; _had_err=1; continue; }
+  _node_info "$_tag" "$_cfg" 0 "$_port"
+  _proto="$(_kexpr '((d.get("data") or {}).get("protocol")) or ""')"
+  # kctl 回执里的 warnings 原样带出来（无认证 / 回落降级等）
+  python3 - "$KOUT" "$WORK/warnings.jsonl" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    raise SystemExit(0)
+for w in (((d.get("data") or {}).get("warnings")) or []):
+    if isinstance(w, dict):
+        open(sys.argv[2], "a", encoding="utf-8").write(
+            json.dumps(w, ensure_ascii=False) + "\n")
+PY
+  python3 - "$WORK/nodes.jsonl" "$_tag" "$_proto" <<'PY'
+import json, sys
+p, tag, proto = sys.argv[1:4]
+lines = [json.loads(x) for x in open(p, encoding="utf-8") if x.strip()]
+for x in lines:
+    if x.get("tag") == tag:
+        x["proto"] = proto
+open(p, "w", encoding="utf-8").write("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in lines))
+PY
+  _created=$((_created + 1))
+  log "  已建节点: $_tag ($PROTO:$_port, tier=$EFF_TIER)"
+done
+
+# ---------------------------------------------------------------- 服务重载（一次）
+_service="unchanged"
+if (( _created > 0 )); then
+  if [[ -n "${XRAY_BASE:-}" ]]; then
+    _service="not-managed"
+  else
+    _run_kctl service status --json
+    _active="$(_kexpr '((d.get("data") or {}).get("active") or "").strip()')"
+    if [[ "$_active" == "active" ]]; then
+      _run_kctl service restart --json
+      if [[ $KRC -ne 0 ]]; then
+        _add_error "" "节点已写入，但 xrayls 重启失败" "INTERNAL"
+        _had_err=1; _service="restart_failed"
+      else
+        _service="reloaded"
+      fi
+    else
+      _service="not-managed"
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------- CDN
+if [[ "$CDN_MODE" == "off" ]]; then
+  printf '%s' '{"mode":"off","applied":false,"reason":""}' >"$WORK/cdn.json"
+else
+  _port0="$(python3 - "$WORK/nodes.jsonl" <<'PY'
+import json, sys
+lines = [json.loads(x) for x in open(sys.argv[1], encoding="utf-8") if x.strip()]
+print(lines[0]["port"] if lines else "")
+PY
+)"
+  python3 - "$_port0" >"$WORK/cdn.json" <<'PY'
+import json, sys
+print(json.dumps({"mode": "argo", "applied": False,
+                  "upstream": "127.0.0.1:%s" % sys.argv[1],
+                  "reason": "隧道与域名回写由 PCC 负责"}, ensure_ascii=False))
+PY
+fi
+
+# ---------------------------------------------------------------- 收尾
+if (( _had_err )); then
+  _code0="$(python3 - "$WORK/errors.jsonl" <<'PY'
+import json, sys
+for ln in open(sys.argv[1], encoding="utf-8"):
+    ln = ln.strip()
+    if ln:
+        try:
+            print(json.loads(ln).get("code") or "INTERNAL"); break
+        except Exception:
+            pass
+else:
+    print("INTERNAL")
+PY
+)"
+  _exit0="$(case "$_code0" in CONFLICT) echo 4;; NEED_MANUAL) echo 6;; UNSUPPORTED) echo 3;; INVALID_ARGUMENT) echo 2;; *) echo 1;; esac)"
+  _finish 0 "$_code0" "partially installed" "$_exit0"
+fi
+P_SERVICE="$_service" _finish 1 OK "installed" 0
