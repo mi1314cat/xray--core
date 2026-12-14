@@ -273,6 +273,8 @@ NGXEOF
   grep -q -- '-t' "$NGX/nginx.log" 2>/dev/null && pass "nginx -t 被调用" || fail "没有调用 nginx -t"
   [[ "$(json_get "$TMP/ngx.out" '((d.get("data") or {}).get("cdn") or {}).get("applied")')" == "True" ]] && \
     pass "回执 cdn.applied=true" || fail "回执 cdn.applied 不是 true"
+  [[ "$(json_get "$TMP/ngx.out" '((d.get("data") or {}).get("cdn") or {}).get("mode")')" == "nginx" ]] && \
+    pass "回执 cdn.mode=nginx" || fail "回执 cdn.mode 不是 nginx"
   # 卸载：只删带标记的那一个
   env NGINX_CONF_ROOTS="$NGX/conf.d" PCC_NGINX_BIN="$NGX/bin/nginx" \
       PCC_NGINX_BACKUP_DIR="$NGX/backups" FAKE_NGINX_LOG="$NGX/nginx.log" \

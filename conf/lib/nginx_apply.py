@@ -1192,8 +1192,10 @@ def apply_managed_site(domain, port, transport="xhttp", path="/", slug=None,
     """
     def _fail(code, message, **kw):
         d = {"ok": False, "code": code, "message": message,
+             "mode": "nginx",
              "host": ("docker" if docker else "host"), "snippet": "",
              "existing_sites": kw.get("existing_sites", []),
+             "existing_site_files": kw.get("existing_site_files", []),
              "conflicts": kw.get("conflicts", []),
              "backup": kw.get("backup", ""), "verify": {},
              "reason": kw.get("reason", ""), "applied": False}
@@ -1234,7 +1236,8 @@ def apply_managed_site(domain, port, transport="xhttp", path="/", slug=None,
     marker = f"{PCC_MANAGED_PREFIX}{slug} v1"
 
     sites = list_sites(docker)
-    existing = [{"file": f, "server_name": sn} for f, sn in sites]
+    existing = [str(sn) for _f, sn in sites]
+    existing_detail = [{"file": f, "server_name": sn} for f, sn in sites]
 
     # 同名 server_name 已存在 -> 冲突；只有"我们自己的同一个 slug"可以覆盖。
     conflicts = []
@@ -1248,7 +1251,8 @@ def apply_managed_site(domain, port, transport="xhttp", path="/", slug=None,
     if conflicts:
         return _fail("CONFLICT",
                      f"server_name {domain} 已存在于 {len(conflicts)} 个文件；不合并、不覆盖",
-                     existing_sites=existing, conflicts=conflicts)
+                     existing_sites=existing, conflicts=conflicts,
+                     existing_site_files=existing_detail)
 
     body = _managed_site_text(domain, port, transport, path)
     body = body.replace("# pcc-managed: {slug} v1", marker)
@@ -1260,14 +1264,18 @@ def apply_managed_site(domain, port, transport="xhttp", path="/", slug=None,
         old = b""
     if old == data:
         return {"ok": True, "code": "OK", "message": "unchanged",
+                "mode": "nginx",
                 "host": ("docker" if docker else "host"), "snippet": target,
-                "existing_sites": existing, "conflicts": [], "backup": "",
+                "existing_sites": existing, "existing_site_files": existing_detail,
+                "conflicts": [], "backup": "",
                 "verify": {}, "reason": "", "applied": True}
 
     if dry_run:
         return {"ok": True, "code": "OK", "message": "dry-run",
+                "mode": "nginx",
                 "host": ("docker" if docker else "host"), "snippet": target,
-                "existing_sites": existing, "conflicts": [], "backup": "",
+                "existing_sites": existing, "existing_site_files": existing_detail,
+                "conflicts": [], "backup": "",
                 "verify": {}, "reason": "", "applied": False}
 
     # ---- 前置校验：现有配置本来就坏 -> 什么都不写 ----
@@ -1345,8 +1353,10 @@ def apply_managed_site(domain, port, transport="xhttp", path="/", slug=None,
                   "片段已写入并 reload，但这个入口不可用（需要 stream{} 或改用 "
                   "ws/xhttp/grpc）")
     return {"ok": True, "code": "OK", "message": "installed",
+            "mode": "nginx",
             "host": ("docker" if docker else "host"), "snippet": target,
-            "existing_sites": existing, "conflicts": [], "backup": bdir,
+            "existing_sites": existing, "existing_site_files": existing_detail,
+            "conflicts": [], "backup": bdir,
             "verify": verify, "reason": reason, "applied": True}
 
 
@@ -1358,6 +1368,7 @@ def remove_managed_site(slug, docker=None, dry_run=False, backup_root=None):
     """
     def _fail(code, message, **kw):
         return {"ok": False, "code": code, "message": message,
+                "mode": "nginx",
                 "host": ("docker" if docker else "host"), "snippet": "",
                 "removed": False, "existing_sites": kw.get("existing_sites", []),
                 "backup": kw.get("backup", ""), "reason": kw.get("reason", "")}
@@ -1385,18 +1396,20 @@ def remove_managed_site(slug, docker=None, dry_run=False, backup_root=None):
     slug = re.sub(r"[^a-z0-9.-]+", "-", slug).strip("-.") or "site"
     marker = f"{PCC_MANAGED_PREFIX}{slug} v1"
     target = f"{root.rstrip('/')}/pcc-{slug}.conf"
-    existing = [{"file": f, "server_name": sn} for f, sn in list_sites(docker)]
+    existing = [str(sn) for _f, sn in list_sites(docker)]
     try:
         first = _managed_file_marker(target, docker)
     except OSError:
         first = ""
     if first != marker:
         return {"ok": True, "code": "OK", "message": "not-managed-not-found",
+                "mode": "nginx",
                 "host": ("docker" if docker else "host"), "snippet": target,
                 "removed": False, "existing_sites": existing, "backup": "",
                 "reason": ""}
     if dry_run:
         return {"ok": True, "code": "OK", "message": "dry-run",
+                "mode": "nginx",
                 "host": ("docker" if docker else "host"), "snippet": target,
                 "removed": False, "existing_sites": existing, "backup": "",
                 "reason": ""}
@@ -1424,6 +1437,7 @@ def remove_managed_site(slug, docker=None, dry_run=False, backup_root=None):
                      existing_sites=existing, backup=bdir,
                      reason="nginx_reload_failed")
     return {"ok": True, "code": "OK", "message": "removed",
+            "mode": "nginx",
             "host": ("docker" if docker else "host"), "snippet": target,
             "removed": True, "existing_sites": existing, "backup": bdir,
             "reason": ""}
