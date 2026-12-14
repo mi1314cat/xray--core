@@ -488,7 +488,7 @@ MK_ARG_PROTO=""; MK_ARG_PRESET=""; MK_ARG_PORT=""; MK_ARG_TIER=""
 MK_ARG_DOMAIN=""; MK_ARG_CERT=""; MK_ARG_KEY=""; MK_ARG_TAG=""
 MK_ARG_DEST=""; MK_ARG_XHTTP_MODE=""; MK_ARG_ECH=""
 MK_ARG_UUID=""; MK_ARG_PASSWORD=""; MK_ARG_METHOD=""; MK_ARG_USER=""
-MK_ARG_RKEY=""; MK_ARG_RPUB=""
+MK_ARG_RKEY=""; MK_ARG_RPUB=""; MK_ARG_NOAUTH=0
 MK_ERR_MSG=""
 
 # 结果 (成功时由 mk_run 末尾填, --json 前端读)
@@ -525,7 +525,12 @@ mk_arg_usage() {
   --proto <id>      必填。vless / vmess / trojan / shadowsocks / hysteria2 / socks / http
   --preset <N>      预置序号, 默认 1 (vless:1 = 裸 TCP + REALITY + Vision + 后量子)
   --port <N>        监听端口 1-65535 (被占用 → 退出码 4)
-  --tier cdn|nginx  接入方式, 默认 cdn (cdn = 0.0.0.0, nginx = 127.0.0.1)
+  --tier cdn|nginx|loopback
+                    接入方式, 默认: socks/http = loopback, 其余 = cdn
+                    (cdn = 0.0.0.0 公网; nginx = 127.0.0.1 由 nginx 转发;
+                     loopback = 127.0.0.1 仅本机, 不经 nginx)
+  --no-auth         socks/http 建**无认证**节点 (默认自动生成账号密码)。
+                    只在确实要本机/内网用时给; 公网档会得到 warnings 而不是拒绝。
   --domain <D>      TLS 档的域名; 没给证书就按这个域名自签
   --cert <F> / --key <F>  真证书 (可选)。缺证书/缺私钥 → 自签 (x_cert_selfgen)
   --tag <T>         节点 tag (默认 x-<协议><两位编号>-<安全>[-CDN]); 已存在 → 退出码 4
@@ -556,6 +561,7 @@ mk_parse_args() {
         case "$1" in
             --json)          MK_JSON=1 ;;
             --yes|-y)        MK_YES=1 ;;
+            --no-auth)       MK_ARG_NOAUTH=1 ;;
             --proto|--protocol)
                 _ni_need_value "$1" "$#" "${2:-}" || return 2
                 MK_ARG_PROTO="$2"; shift ;;
@@ -629,10 +635,21 @@ mk_parse_args() {
             return 2; }
     fi
     case "${MK_ARG_TIER:-cdn}" in
-        cdn|nginx) ;;
-        *) _e "  --tier 只能是 cdn 或 nginx: $MK_ARG_TIER"
-           MK_ERR_MSG="--tier 只能是 cdn 或 nginx: $MK_ARG_TIER"; return 2 ;;
+        cdn|nginx|loopback) ;;
+        *) _e "  --tier 只能是 cdn / nginx / loopback: $MK_ARG_TIER"
+           MK_ERR_MSG="--tier 只能是 cdn / nginx / loopback: $MK_ARG_TIER"; return 2 ;;
     esac
+    if (( MK_ARG_NOAUTH )); then
+        case "$MK_ARG_PROTO" in
+            socks|http) ;;
+            *) _e "  --no-auth 只对 socks/http 有意义: $MK_ARG_PROTO"
+               MK_ERR_MSG="--no-auth 只对 socks/http 有意义: $MK_ARG_PROTO"; return 2 ;;
+        esac
+        if [[ -n "$MK_ARG_USER" || -n "$MK_ARG_PASSWORD" ]]; then
+            _e "  --no-auth 与 --user/--password 不能同时给 (要么认证, 要么明确不认证)"
+            MK_ERR_MSG="--no-auth 与 --user/--password 互斥"; return 2
+        fi
+    fi
     if [[ -n "$MK_ARG_DOMAIN" && ! "$MK_ARG_DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]]; then
         _e "  域名不合法: $MK_ARG_DOMAIN (只要主机名, 不要端口/路径)"
         MK_ERR_MSG="域名不合法: $MK_ARG_DOMAIN (只要主机名, 不要端口/路径)"
@@ -867,8 +884,14 @@ mk_ni_credential() {
             _g "  Shadowsocks 加密方式 (默认): $m"
             printf '%s|%s' "$m" "$pw" ;;
         socks|http)
-            # ★ 非交互**不给"无认证"**: 建到公网口上就是开放代理。
-            #   要无认证的本地代理请用菜单 13 的交互路径 (它会明说代价)。
+            # ★ 默认仍然自动生成认证 (建到公网口上就是开放代理)。但用户
+            #   明确给 --no-auth 时**不拒绝** —— 安全默认档已经收窄到
+            #   127.0.0.1 (loopback), 要公网还坚持无认证的人得到的是
+            #   kctl 回执里的 warnings, 而不是一句"不行"。
+            if (( MK_ARG_NOAUTH )); then
+                _y "  按 --no-auth 建无认证 $proto (仅建议本机/可信内网使用)"
+                printf '%s' ""; return 0
+            fi
             u="${MK_ARG_USER:-}"; [[ -n "$u" ]] || u="u$(head -c 9 /dev/urandom | base64 | tr -d '/+=' | head -c 10)"
             pw="${MK_ARG_PASSWORD:-}"; [[ -n "$pw" ]] || pw=$(head -c 18 /dev/urandom | base64 | tr -d '/+=' | head -c 20)
             _g "  $proto 认证 (自动生成): $u / ****"
@@ -1086,17 +1109,33 @@ mk_ask_port() {
     printf '%s' "$p"
 }
 
-mk_ask_tier() {
-    # 非交互守卫: --tier 直接给, 不给就是 cdn (与交互路径回车同义)。不问、不画菜单。
+mk_ask_tier() { # <协议>
+    # 非交互守卫: --tier 直接给; 不给时 socks/http 默认 loopback, 其余 cdn。
+    #
+    # ★ 为什么按协议分默认值: socks/http 的预置是**无认证/弱认证的本地
+    #   代理**, 以前默认 cdn (=0.0.0.0) 等于两步就在公网开出一个开放代理。
+    #   现在默认只绑 127.0.0.1, 要公网必须显式 --tier cdn —— 自由度还在,
+    #   但不再是"不选就中招"。
+    local proto="${1:-}"
     if (( MK_NI )); then
-        printf '%s' "${MK_ARG_TIER:-cdn}"; return 0
+        if [[ -n "${MK_ARG_TIER:-}" ]]; then printf '%s' "$MK_ARG_TIER"
+        elif [[ "$proto" == "socks" || "$proto" == "http" ]]; then printf 'loopback'
+        else printf 'cdn'; fi
+        return 0
     fi
     # ★ 原来 `*) printf 'cdn'` —— 敲错 / 敲 9 / 直接回车, 一律当"CDN"。
-    #   用 ui_ask_num: 越界会重画列表问一遍, 回车才走默认 1。
+    #   用 ui_ask_num: 越界会重画列表问一遍, 回车才走默认。
+    local def_i=1
+    [[ "$proto" == "socks" || "$proto" == "http" ]] && def_i=3
     ui_note "  1) CDN 直连    Xray 监听 0.0.0.0, Cloudflare 回源到端口"
     ui_note "  2) Nginx 转发   Xray 监听 127.0.0.1, 由 nginx 统一入口转发"
-    local c; c=$(ui_ask_num "接入方式" 1 2) || { printf 'cdn'; return 0; }
-    [[ "$c" == "2" ]] && printf 'nginx' || printf 'cdn'
+    ui_note "  3) 仅本机       Xray 监听 127.0.0.1, 不配 nginx (本地代理推荐)"
+    local c; c=$(ui_ask_num "接入方式" 1 3 "$def_i") || { printf 'cdn'; return 0; }
+    case "$c" in
+        2) printf 'nginx' ;;
+        3) printf 'loopback' ;;
+        *) printf 'cdn' ;;
+    esac
 }
 
 mk_ask_credential() {
@@ -1220,7 +1259,7 @@ mk_run() {
     local port
     port=$(mk_ask_port); _prc=$?
     (( _prc == 0 )) || { mk_err_sync "$_prc"; return "$_prc"; }
-    local tier; tier=$(mk_ask_tier)
+    local tier; tier=$(mk_ask_tier "$proto")
     echo
 
     local cred

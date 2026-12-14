@@ -2623,13 +2623,18 @@ fld("port", "监听端口", "port", group="basic",
          "已被占用 → exit 4 CONFLICT：内核不替你换端口，否则\"我让你开 30001\"和"
          "\"实际开在 3xxxx\"之间会出现一个没人知道的差。")
 
-fld("tier", "接入方式", "enum", default="cdn", group="basic", values=["cdn", "nginx"],
+fld("tier", "接入方式", "enum",
+    default=("loopback" if proto in ("socks", "http") else "cdn"),
+    group="basic", values=["cdn", "nginx", "loopback"],
     value_labels={"cdn": "0.0.0.0（直连 / CDN 回源）",
-                  "nginx": "127.0.0.1（经 nginx 转发）"},
+                  "nginx": "127.0.0.1（经 nginx 转发）",
+                  "loopback": "127.0.0.1（仅本机；可经 nginx 转发）"},
     help="★ 不是预置分档。cdn = Xray 监听 0.0.0.0，Cloudflare 回源到该端口；"
-         "nginx = 只监听 127.0.0.1，由 nginx 统一入口转发。取值为 mknode 的 case 白名单。"
-         "☆ 下拉里显示的是**监听地址**（0.0.0.0 / 127.0.0.1），提交的值仍是 cdn / nginx ——"
-         "标签只影响显示，不改契约。")
+         "nginx = 只监听 127.0.0.1，由 nginx 统一入口转发；"
+         "loopback = 只监听 127.0.0.1，**不配 nginx**（socks/http 的默认档，"
+         "要公网请显式选 cdn）。取值为 mknode 的 case 白名单。"
+         "☆ 下拉里显示的是**监听地址**（0.0.0.0 / 127.0.0.1），提交的值仍是 "
+         "cdn / nginx / loopback —— 标签只影响显示，不改契约。")
 
 fld("tag", "节点名", "text", group="basic",
     help="片段名/文件名。留空 = x-<协议><两位编号>-<安全>[-CDN]。"
@@ -2720,7 +2725,8 @@ if proto in ("vless", "vmess"):
 if proto in ("trojan", "hysteria2", "shadowsocks", "socks", "http"):
     fld("password", "密码", "secret", group="auth", advanced=True, secret=True,
         help="留空由内核生成（ss/socks 按加密方式/协议定长度）。"
-             "非交互建 socks/http 一律带认证：无认证暴露到公网等于开放代理。")
+             "非交互默认带认证；要无认证的本地代理用 create --no-auth，"
+             "回执会带 warnings（无认证暴露到公网等于开放代理）。")
 
 if proto == "shadowsocks":
     fld("method", "SS 加密方式", "enum", default="2022-blake3-aes-128-gcm",
@@ -2779,7 +2785,7 @@ data = {
     "presets": presets_out,
     "derived_enums": {"transport": transports, "security": securities,
                       "reality_transports": reality_tr,
-                      "tier_access": ["cdn", "nginx"],
+                      "tier_access": ["cdn", "nginx", "loopback"],
                       "xhttp_mode": ["stream-up", "packet-up", "stream-one", "auto"]},
     "fields": F,
     "meta": {
@@ -2797,16 +2803,17 @@ data = {
             {"flag": "-h/--help", "reason": "帮助输出，不是节点字段"},
         ],
         "literal_sources": [
-            "tier(access): conf/mknode.sh 的 case cdn|nginx",
+            "tier(access): conf/mknode.sh 的 case cdn|nginx|loopback",
             "xhttp_mode: conf/mknode.sh 的 case stream-up|packet-up|stream-one|auto",
             "ech: conf/mknode.sh 的 case on|off|1|0|yes|no",
             "method: conf/mknode.sh 的 ui_pick 行（SS 加密方式）",
         ],
         "notes": [
-            "--tier 是**接入方式**(cdn|nginx)；presets[].tier 是**预置分档**"
-            "(core|cdn|compat|special) —— 同名不同义，别混。",
+            "--tier 是**接入方式**(cdn|nginx|loopback)；presets[].tier 是**预置分档**"
+            "(core|cdn|compat|special) —— 同名不同义，别混。socks/http 的默认"
+            "接入方式是 loopback（只听 127.0.0.1），要公网必须显式选 cdn。",
             "fields[].value_labels（可选，只出现在 enum 上）是给 UI 的**显示标签**："
-            "提交时仍然传 values 里的原值（如 tier 的 cdn / nginx，不许传标签文本）。"
+            "提交时仍然传 values 里的原值（如 tier 的 cdn / nginx / loopback，不许传标签文本）。"
             "不带它的枚举字段形状与以前完全一致，读不到就按原值显示。",
             "derived 字段（transport/security/flow/enh）只读；create --params 传它们会 "
             "INVALID_ARGUMENT(2)：手改它们等于绕过预置表的组合白名单。",
@@ -2873,7 +2880,7 @@ PY
 # mknode.sh + deploy.py 里有一份, 复制到适配层必然漂移。
 cmd_server_node_create() {
   local proto="" port="" domain="" cert="" key="" tag="" preset="" tier=""
-  local dest="" xhttp_mode="" ech="" no_reload=0
+  local dest="" xhttp_mode="" ech="" no_reload=0 no_auth=0
   local fb_dest="" fb_name="" fb_alpn="" fb_path="" fb_arr="" fb_xver=""
   local params="" params_mode=0
   local _f="" _k="" _v="" _r="" _b="" _a="" _i=0
@@ -2891,6 +2898,9 @@ cmd_server_node_create() {
       --dest|--sni)       _need_val "$1" "$#" "${2:-}"; dest="$2";   shift 2 ;;
       --xhttp-mode)       _need_val "$1" "$#" "${2:-}"; xhttp_mode="$2"; shift 2 ;;
       --no-reload)        no_reload=1; shift ;;
+      # socks/http 显式建无认证节点（默认自动生成账号密码）。只影响这一个
+      # 入口；--params 没有这个键（它是模式开关，不是节点字段）。
+      --no-auth)          no_auth=1; shift ;;
       --ech)              _need_val "$1" "$#" "${2:-}"; ech="$2";    shift 2 ;;
       # 回落的简写：与 schema 的 fallback_dest 同一个字段（params 里也叫这个名）。
       --fallback-dest|--fallback)
@@ -3251,10 +3261,29 @@ PY
   fi
   [[ "$timeout" =~ ^[0-9]+$ ]] && (( timeout >= 1 )) || \
     { JSON=1; _json_fail INVALID_ARGUMENT "--timeout 必须是正整数: $timeout" "null" 2; }
-  case "${tier:-cdn}" in
-    cdn|nginx) ;;
-    *) JSON=1; _json_fail INVALID_ARGUMENT "--tier 只能是 cdn 或 nginx: $tier" '{"field":"tier"}' 2 ;;
+  # 接入档位的默认值**按协议**分: socks/http 是本地代理预置, 默认只绑
+  # 127.0.0.1 (loopback); 其余协议保持原来的 cdn。显式 --tier cdn 仍然
+  # 能开公网 —— 只是不再是"不选就中招"。
+  if [[ -z "$tier" ]]; then
+    case "$proto" in
+      socks|http) tier="loopback" ;;
+      *)          tier="cdn" ;;
+    esac
+  fi
+  case "$tier" in
+    cdn|nginx|loopback) ;;
+    *) JSON=1; _json_fail INVALID_ARGUMENT "--tier 只能是 cdn / nginx / loopback: $tier" '{"field":"tier"}' 2 ;;
   esac
+  if (( no_auth )); then
+    case "$proto" in
+      socks|http) ;;
+      *) JSON=1; _json_fail INVALID_ARGUMENT "--no-auth 只对 socks/http 有意义: $proto" '{"field":"no_auth"}' 2 ;;
+    esac
+    case ",$supplied," in
+      *",user,"*|*",password,"*)
+        JSON=1; _json_fail INVALID_ARGUMENT "--no-auth 与 user/password 不能同时给" '{"field":"no_auth"}' 2 ;;
+    esac
+  fi
   [[ -z "$preset" ]] || [[ "$preset" =~ ^[0-9]+$ ]] || \
     { JSON=1; _json_fail INVALID_ARGUMENT "--preset 必须是数字: $preset" '{"field":"preset"}' 2; }
   if [[ -n "$domain" && ! "$domain" =~ ^[A-Za-z0-9.-]+$ ]]; then
@@ -3477,6 +3506,11 @@ fallbacks 数组的 dest（那里支持 /path 与 @abstract）；\
     [[ -n "$preset" ]] && argv+=(--preset "$preset")
     [[ -n "$tier"   ]] && argv+=(--tier "$tier")
   fi
+  # --params 模式里没有 tier 键时也要把**算好的默认档**显式交给内核 ——
+  # 否则"kctl 回执说 loopback"与"mknode 自己又按 cdn 建"会各说各话。
+  # 重复给同一个值没有副作用 (argv 后写者赢)。
+  argv+=(--tier "$tier")
+  (( no_auth )) && argv+=(--no-auth)
 
   local logf; logf="$(mktemp -t kctl-xray-create.XXXXXX 2>/dev/null)" || logf="/tmp/kctl-xray-create.$$"
   local out rc
@@ -3653,6 +3687,25 @@ _warns = []
 if _drop:
     _warns.append({"field": "fallbacks", "reason": _drop,
                    "requested": _req, "applied": 0, "message": _warn})
+# ★ socks/http 无认证：不拒绝（用户要自由度），但必须让调用方在回执里
+#   看见风险。以前只有交互路径能建出无认证节点，kctl 里一路静默；现在
+#   --no-auth 是显式开关，这条警告就是它的"代价说明"。
+_iproto = str(_inb.get("protocol") or dd.get("protocol") or "").lower()
+if _iproto in ("socks", "http"):
+    _acc = ((_inb.get("settings") or {}).get("accounts")) or []
+    if not _acc:
+        _listen = str(_inb.get("listen") or "").strip()
+        _public = _listen in ("0.0.0.0", "::", "")
+        _msg = ("该节点**无认证**：任何人都能用它。"
+                + ("当前监听 0.0.0.0（公网可达）= 开放代理，请用防火墙/安全组"
+                   "限制来源，或改成 --tier loopback 只给本机用。"
+                   if _public else
+                   "当前只监听 %s（仅本机/本机进程可达），"
+                   "不要在没有认证的情况下改成公网监听。"
+                   % (_listen or "127.0.0.1")))
+        _warns.append({"field": "auth", "reason": "no_auth",
+                       "listen": _listen or "127.0.0.1",
+                       "public": _public, "message": _msg})
 # ★ 内核实测语义（RN, xray 26.11.9）：fallbacks 按 (name, alpn, path) **三级精确匹配**，
 #   不是按数组顺序。某个 (name, alpn) 组只要有带 path 的条目，就必须同组再有一条
 #   path 为空的"组默认"，否则该组其它请求直接 failed to find the default "path"

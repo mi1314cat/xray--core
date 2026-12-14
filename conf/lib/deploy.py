@@ -18,11 +18,18 @@
 
 ## 接入档位
 
-    cdn     监听 0.0.0.0, Cloudflare 直接回源到端口, 不需要 nginx
-    nginx   监听 127.0.0.1, 由 nginx 统一入口转发
+    cdn       监听 0.0.0.0, Cloudflare 直接回源到端口, 不需要 nginx
+    nginx     监听 127.0.0.1, 由 nginx 统一入口转发
+    loopback  监听 127.0.0.1, **不经 nginx** —— 只给本机/本机上的其它进程用
+              (socks/http 这类本地代理的安全默认档; 要公网就显式选 cdn)
 
 CDN 档位下 Xray 绑定 0.0.0.0 是必须的 —— 只绑 127.0.0.1 的话 Cloudflare
 回源直接被拒, 而面板显示一切正常。
+
+loopback 与 nginx 的区别不是监听地址 (两者都绑 127.0.0.1), 而是"谁负责
+接手外部流量": nginx 档由本脚本顺手配 nginx 站点, loopback 档则**什么都不配**
+—— 节点本来就只给本机用。把它当成 cdn 会开出一个谁都能连的代理, 当成
+nginx 又会凭空要求域名/站点, 两种错都不该发生。
 """
 
 import json
@@ -34,6 +41,7 @@ import node_build  # noqa: E402
 
 ACCESS_CDN = "cdn"
 ACCESS_NGINX = "nginx"
+ACCESS_LOOPBACK = "loopback"
 
 # ---------------------------------------------------------------- 路径口径
 #
@@ -69,7 +77,8 @@ def default_share_dir():
 
 
 # 各档位下 Xray 的监听地址
-LISTEN_FOR = {ACCESS_CDN: "0.0.0.0", ACCESS_NGINX: "127.0.0.1"}
+LISTEN_FOR = {ACCESS_CDN: "0.0.0.0", ACCESS_NGINX: "127.0.0.1",
+              ACCESS_LOOPBACK: "127.0.0.1"}
 
 # ---------------------------------------------------------------- 对外地址
 #
@@ -159,7 +168,8 @@ def plan(protocol, transport, security, opts=None, tier=None):
     errors = []
 
     if tier not in LISTEN_FOR:
-        errors.append(f"未知接入档位: {tier} (可选 {ACCESS_CDN} / {ACCESS_NGINX})")
+        errors.append(f"未知接入档位: {tier} "
+                      f"(可选 {ACCESS_CDN} / {ACCESS_NGINX} / {ACCESS_LOOPBACK})")
         tier = ACCESS_CDN
 
     port = opts.get("port")
@@ -179,6 +189,8 @@ def plan(protocol, transport, security, opts=None, tier=None):
     # 公网 IP。之前无条件要求域名, 于是 "shadowsocks + 裸 TCP + 无加密"
     # 这个完全合法的组合永远建不出来, 而且报错说的是"缺少域名", 与用户
     # 实际遇到的问题 (他压根不知道要域名) 无关。
+    # ★ loopback 档不改变"TLS 要域名": 它虽然只给本机用, 但 Xray 仍要一张
+    #   证书才能完成 TLS 握手 —— 没有域名就没有自签 CN, 不能偷偷降级。
     if not domain and (security == "tls" or tier == ACCESS_NGINX):
         errors.append("缺少域名 (TLS 要证书, nginx 档要挂站点)")
 
@@ -201,7 +213,13 @@ def plan(protocol, transport, security, opts=None, tier=None):
     # 裸 TCP / REALITY 走 CDN 是可行的 (Cloudflare 支持 Spectrum, 但那是
     # 付费档), 而默认的免费橙云只代理 HTTP(S) —— WS/gRPC/XHTTP 可以,
     # 裸 TCP 会被 Cloudflare 直接拒掉。这是最常见的"配置全对但连不上"。
-    if tier == ACCESS_CDN and transport in ("tcp", "raw") and security == "none":
+    # ★ socks/http 例外: 这两个是**本地代理**, 用户显式选 cdn 的意思是
+    #   "我就要它在 0.0.0.0 直连"(自建内网/跳板), 不是"挂到 Cloudflare 橙云"。
+    #   任务 A 明确要求"显式 --tier cdn 仍能出公网", 在这里拦掉就变成了
+    #   "默认安全"实现成"公网选项不存在"。风险由 kctl 的 no_auth warnings
+    #   负责说清楚, 不靠把合法组合判死。
+    if tier == ACCESS_CDN and transport in ("tcp", "raw") and security == "none" \
+            and protocol not in ("socks", "http"):
         errors.append(
             "CDN 档位下裸 TCP + 无加密不可用: Cloudflare 橙云只代理 HTTP(S), "
             "裸 TCP 会被直接拒绝。改用 WS/gRPC/XHTTP, 或切到 nginx 档位。"
@@ -216,7 +234,11 @@ def plan(protocol, transport, security, opts=None, tier=None):
     # ★ 对外地址取不到时, REALITY **明确报错**, 绝不拿伪装域名顶替。
     #   (其它档位保持原有回落: 缺地址时 share_target 会拒发并说明原因,
     #    不会写出一条指向别人站点的链接。)
-    if not public_host and (security or "").lower() == "reality":
+    #   ★ loopback 档例外: 节点本来就只给本机用, 本来就不该发布, 不能因为
+    #     "取不到公网地址"把它判死 —— 否则 socks/http 的安全默认档反而建不出来。
+    #     发布侧 (nodes.share_target) 仍会对绑回环的节点拒发并说明原因。
+    if not public_host and (security or "").lower() == "reality" \
+            and tier != ACCESS_LOOPBACK:
         errors.append(
             "取不到本机对外地址 (客户端该连哪个地址)。\n"
             "  原因: REALITY 的 dest/sni 是**伪装目标**, 不是本机地址 ——\n"
@@ -895,7 +917,8 @@ def _print_plan(r, protocol, transport, security, tier):
 
 
 def describe(protocol, transport, security, tier):
-    t = {"cdn": "CDN 直连", "nginx": "Nginx 转发"}.get(tier, tier)
+    t = {"cdn": "CDN 直连", "nginx": "Nginx 转发",
+         "loopback": "仅本机 (127.0.0.1, 不经 nginx)"}.get(tier, tier)
     return f"{node_build.describe(protocol, transport, security)} · {t}"
 
 
@@ -1112,7 +1135,8 @@ if __name__ == "__main__":
     #   argparse 的 default 会**悄悄覆盖**那个判断: 于是 nginx 档节点被补成
     #   tier=cdn, 发布侧按"绑回环又没 nginx"拒发 —— 节点在, 却永远进不了订阅。
     #   plan() 那边收到 None 时自己兜成 cdn, 行为不变。
-    ap.add_argument("--tier", default=None, choices=[ACCESS_CDN, ACCESS_NGINX])
+    ap.add_argument("--tier", default=None,
+                    choices=[ACCESS_CDN, ACCESS_NGINX, ACCESS_LOOPBACK])
     ap.add_argument("--password")
     ap.add_argument("--uuid")
     ap.add_argument("--method")

@@ -3,11 +3,13 @@
 # tools/check_value_labels.sh — schema 的枚举**显示标签**（R6）
 #
 # 为什么要有这个自测
-#   用户看到的下拉里只有 `cdn` / `nginx` 两个词，看不出"哪个是直连、哪个过 nginx"。
-#   口径是 **值不变、只改显示**：面板显示 `0.0.0.0（直连 / CDN 回源）` /
-#   `127.0.0.1（经 nginx 转发）`，提交给内核的仍然是 cdn / nginx。
+#   用户看到的下拉里只有 `cdn` / `nginx` / `loopback` 三个词，看不出"哪个是直连、
+#   哪个过 nginx、哪个只给本机"。口径是 **值不变、只改显示**：面板显示
+#   `0.0.0.0（直连 / CDN 回源）` / `127.0.0.1（经 nginx 转发）` /
+#   `127.0.0.1（仅本机；可经 nginx 转发）`，提交给内核的仍是原值。
 #   这种"多一层显示"最容易悄悄改坏两件事，所以逐条钉住：
-#     ① 契约不变：`tier.values` 必须还是 ["cdn","nginx"]、default 还是 cdn；
+#     ① 契约不变：`tier.values` 必须还是 ["cdn","nginx","loopback"]；
+#        default 按协议分（socks/http = loopback，其余 = cdn）；
 #        标签文本绝不许被当成可选值（value_labels 的键必须 ⊆ values）；
 #     ② 向后兼容：**没有** value_labels 的枚举字段，JSON 形状与以前一致
 #        （不凭空多一个键，UI 读不到就显示原值 —— 不许报错、不许白屏）；
@@ -85,20 +87,26 @@ if not fields:
     print("DONE|")
     raise SystemExit(0)
 
-# ---- ① tier：值不变（契约），标签只加显示
+# ---- ① tier：值约定 + 按协议分的默认值，标签只加显示
 tier = by.get("tier") or {}
 say(tier.get("type") == "enum", "tier 仍是 enum（type=%r）" % tier.get("type"))
-say(tier.get("values") == ["cdn", "nginx"],
-    "tier.values 仍是 [cdn, nginx]（实际 %r）" % (tier.get("values"),))
-say(tier.get("default") == "cdn", "tier.default 仍是 cdn（实际 %r）" % (tier.get("default"),))
+say(tier.get("values") == ["cdn", "nginx", "loopback"],
+    "tier.values 是 [cdn, nginx, loopback]（实际 %r）" % (tier.get("values"),))
+_want_def = "loopback" if proto in ("socks", "http") else "cdn"
+say(tier.get("default") == _want_def,
+    "tier.default = %s（实际 %r）" % (_want_def, tier.get("default")))
 vl = tier.get("value_labels")
-say(isinstance(vl, dict) and set(vl) == {"cdn", "nginx"},
-    "tier.value_labels 两个键都在（实际 %r）" % (sorted(vl) if isinstance(vl, dict) else vl,))
+say(isinstance(vl, dict) and set(vl) == {"cdn", "nginx", "loopback"},
+    "tier.value_labels 三个键都在（实际 %r）" % (sorted(vl) if isinstance(vl, dict) else vl,))
 if isinstance(vl, dict):
     say("0.0.0.0" in str(vl.get("cdn", "")),
         "labels.cdn 含 0.0.0.0：%r" % (vl.get("cdn"),))
     say("127.0.0.1" in str(vl.get("nginx", "")),
         "labels.nginx 含 127.0.0.1：%r" % (vl.get("nginx"),))
+    # loopback 不是 nginx 专用档：socks/http 不走 nginx 也用它，文案必须中性
+    say("127.0.0.1" in str(vl.get("loopback", ""))
+        and "仅本机" in str(vl.get("loopback", "")),
+        "labels.loopback 中性（含 127.0.0.1 + 仅本机）：%r" % (vl.get("loopback"),))
     say(all(str(v).strip() for v in vl.values()), "标签文本都非空")
 
 # ---- ② 标签的键必须 ⊆ values（标签不许变成"选不了的值"）
@@ -129,8 +137,8 @@ say(isinstance(pvl, dict) and set(pvl).issubset(
     % (len(pvl) if isinstance(pvl, dict) else 0))
 
 # ---- ⑥ 派生枚举清单（PCC 的另一条读路径）与 tier.values 同口径
-say(data["derived_enums"].get("tier_access") == ["cdn", "nginx"],
-    "derived_enums.tier_access 仍是 [cdn, nginx]")
+say(data["derived_enums"].get("tier_access") == ["cdn", "nginx", "loopback"],
+    "derived_enums.tier_access 是 [cdn, nginx, loopback]")
 
 # ---- ⑦ show_if 只许引用**非派生**字段（否则下拉永远不显示）
 derived = {n for n, f in by.items() if f.get("derived")}
