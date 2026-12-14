@@ -1450,6 +1450,13 @@ mk_run() {
         fi
     fi
 
+    # 非 TLS 协议也可能需要域名：nginx 档的 deploy.plan 要用它挂站点。
+    # 以前 domain 只在 sec=tls 分支里赋值，于是 socks/http 这类 sec=none 的
+    # 节点一选 --tier nginx 就报"缺少域名"，而 --domain 明明已经给了。
+    if [[ -z "$domain" && -n "${MK_ARG_DOMAIN:-}" && "$tier" == "nginx" ]]; then
+        domain="$MK_ARG_DOMAIN"
+    fi
+
 
     # ---- 加密增强: 现调内核生成成对密钥 ----
     #

@@ -1061,7 +1061,11 @@ def _write_plan(r, conf_dir, share_dir):
         print(f"[提示] 生成单节点链接失败（节点本身已建好）: {_e}", file=sys.stderr)
     _emit_products(r, conf_dir, share_dir, tag)
 
-    if r.get("nginx"):
+    # ★ install-preset.sh 的 --cdn nginx 自己会调用 apply_plan() 写独立的
+    #   `pcc-<slug>.conf`；如果这里再走旧的 "插 location 进已有站点"，同一件事
+    #   会被做两遍（而且旧路径没有 pcc-managed 标记，卸载不掉）。
+    #   这个开关只由 install-preset 设置，手工建节点行为不变。
+    if r.get("nginx") and os.environ.get("XRAY_SKIP_NGINX_AUTO") != "1":
         ok, why = _configure_nginx(r)
         n = r["nginx"]
         if ok:
@@ -1115,6 +1119,31 @@ def _emit_products(r, conf_dir, share_dir, tag):
         print(f"[警告] 生成 mihomo YAML 时出错 (节点本身已建好): {e}", file=sys.stderr)
 
 
+# ---------------------------------------------------------------- CDN 入口接线
+#
+# `install-preset.sh --cdn nginx` 只做编排，nginx 片段的生成/校验/备份/reload
+# 全部落在 conf/lib/nginx_apply.py 的 apply_managed_site() 里（单一真源）。
+# 这里只做一层薄适配：deploy 侧别的代码都走 `_configure_nginx`，而那个函数
+# 是"往已有站点插 location"的旧形态；preset 的 `--cdn nginx` 要的是独立的
+# `conf.d/pcc-<slug>.conf`，所以显式转调 apply_managed_site。
+def apply_plan(domain, port, transport="xhttp", path="/", slug=None,
+               docker=None, dry_run=False, backup_root=None):
+    """建/更新 `pcc-<slug>.conf`；返回 dict（ok/code/snippet/...）。"""
+    import nginx_apply
+    return nginx_apply.apply_managed_site(
+        domain=domain, port=int(port), transport=transport, path=path,
+        slug=slug, docker=docker, dry_run=bool(dry_run),
+        backup_root=backup_root)
+
+
+def remove_plan(slug, docker=None, dry_run=False, backup_root=None):
+    """只删带 `# pcc-managed: <slug> v1` 的文件。"""
+    import nginx_apply
+    return nginx_apply.remove_managed_site(
+        slug=slug, docker=docker, dry_run=bool(dry_run),
+        backup_root=backup_root)
+
+
 if __name__ == "__main__":
     # 规划预演: 不写盘, 只看方案是否可行
     import argparse
@@ -1146,11 +1175,36 @@ if __name__ == "__main__":
     ap.add_argument("--conf-dir", help="片段输出目录 (默认 $XRAY_CONF_DIR 或 $XRAY_BASE/conf)")
     ap.add_argument("--share-dir", help="分享元数据目录 (默认 $XRAY_SHARE_DIR 或 $XRAY_BASE/out/share)")
     ap.add_argument("--apply", action="store_true", help="直接落盘而不只是预演")
+    # install-preset.sh 的 --cdn nginx / --cdn-remove 接线：
+    # 片段生成/校验/备份/reload 全部在 conf/lib/nginx_apply.py，这里只做 JSON 入口。
+    ap.add_argument("--apply-plan-json", metavar="JSON",
+                    help="建/更新 pcc-<slug>.conf（给 install-preset.sh 的 --cdn nginx）")
+    ap.add_argument("--remove-plan", metavar="SLUG",
+                    help="只删带 `# pcc-managed: <slug>` 标记的 nginx 片段")
+    ap.add_argument("--plan-dry-run", action="store_true",
+                    help="配合 --apply-plan-json/--remove-plan：只报告，不写不 reload")
     ap.add_argument("--client-encryption",
                     help="客户端那一半的 VLESS 会话加密串 (协议脚本手里有, 推不出来)")
     ap.add_argument("--cert-file")
     ap.add_argument("--key-file")
     a = ap.parse_args()
+
+    # ---- CDN 入口（install-preset.sh 的 --cdn nginx / --cdn-remove） ----
+    if a.apply_plan_json or a.remove_plan:
+        _codes = {"UNSUPPORTED": 3, "CONFLICT": 4, "NEED_MANUAL": 6,
+                  "INVALID_ARGUMENT": 2}
+        if a.remove_plan:
+            r = remove_plan(a.remove_plan, docker=None, dry_run=a.plan_dry_run)
+        else:
+            raw = a.apply_plan_json
+            if raw.startswith("@"):
+                with open(raw[1:], encoding="utf-8") as f:
+                    raw = f.read()
+            spec = json.loads(raw)
+            spec.setdefault("dry_run", a.plan_dry_run)
+            r = apply_plan(**spec)
+        print(json.dumps(r, ensure_ascii=False))
+        raise SystemExit(0 if r.get("ok") else _codes.get(r.get("code"), 1))
 
     # ---- --adopt: 补发布 ----
     if a.adopt:

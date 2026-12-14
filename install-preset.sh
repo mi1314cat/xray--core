@@ -302,9 +302,6 @@ case "$TIER" in loopback|public) ;; *)
   _fail 2 INVALID_ARGUMENT "--tier 只能是 loopback 或 public: $TIER" ;; esac
 case "$CDN_MODE" in off|nginx|argo) ;; *)
   _fail 2 INVALID_ARGUMENT "--cdn 只能是 off / nginx / argo: $CDN_MODE" ;; esac
-if [[ "$CDN_MODE" == "nginx" ]]; then
-  _fail 3 UNSUPPORTED "--cdn nginx 的接线（nginx_apply.py）在下一个提交落地；本次先支持 off / argo"
-fi
 case "$ON_EXIST" in reuse|recreate) ;; *)
   _fail 2 INVALID_ARGUMENT "--on-exist 只能是 reuse 或 recreate: $ON_EXIST" ;; esac
 [[ "$COUNT" =~ ^[0-9]+$ ]] && (( 10#$COUNT >= 1 )) || \
@@ -349,6 +346,9 @@ case "$EFF_TIER" in
 esac
 
 export P_PRESET="$PRESET" P_TIER="$EFF_TIER" P_DRY="$DRY"
+# --cdn nginx 由本脚本在下面调用 deploy.apply_plan() 写独立的 pcc-<slug>.conf；
+# 不让 deploy._write_plan 再走旧的"插 location 进已有站点"（那会写两遍）。
+[[ "$CDN_MODE" == "nginx" ]] && export XRAY_SKIP_NGINX_AUTO=1
 
 # ---------------------------------------------------------------- --cdn-remove
 if [[ -n "$CDN_REMOVE" ]]; then
@@ -497,7 +497,16 @@ done
 # ---------------------------------------------------------------- dry-run
 if [[ "$DRY" == "1" ]]; then
   log "── dry-run：以下动作不会执行 ──"
-  if [[ "$CDN_MODE" == "argo" ]]; then
+  if [[ "$CDN_MODE" == "nginx" ]]; then
+    _slug="$(printf '%s' "${DOMAIN:-$PRESET}" | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9.-]/-/g;s/^[-.]*//;s/[-.]*$//')"
+    _dp="$HERE/conf/lib/deploy.py"
+    if [[ -f "$_dp" ]]; then
+      _spec="$(python3 -c 'import json,sys;print(json.dumps({"domain":sys.argv[1],"port":int(sys.argv[2]),"transport":sys.argv[3],"path":sys.argv[4],"slug":sys.argv[5],"dry_run":True},ensure_ascii=False))' \
+        "$DOMAIN" "${PORTS[0]}" "xhttp" "/" "$_slug")"
+      if _r="$(python3 "$_dp" --apply-plan-json "$_spec" 2>/dev/null)"; then :; fi
+      [[ -n "${_r:-}" ]] && printf '%s' "$_r" >"$WORK/cdn.json"
+    fi
+  elif [[ "$CDN_MODE" == "argo" ]]; then
     python3 - "${PORTS[0]}" >"$WORK/cdn.json" <<'PY'
 import json, sys
 print(json.dumps({"mode": "argo", "applied": False,
@@ -521,6 +530,31 @@ print(json.dumps({"tag": tag, "proto": proto,
 PY
   done
   P_SERVICE="unchanged" _finish 1 OK "dry-run" 0
+fi
+
+# ---------------------------------------------------------------- CDN 预检
+# --cdn nginx 先做一次**只读**预检：没有可用 nginx / server_name 冲突 /
+# 现有配置坏了，在动任何节点之前就退 3/4/6 —— 否则会先建出节点再报 nginx 失败，
+# 留下一个"建了但入口没配上"的半成品。
+if [[ "$CDN_MODE" == "nginx" ]]; then
+  _dp="$HERE/conf/lib/deploy.py"
+  [[ -f "$_dp" ]] || _fail 3 UNSUPPORTED "缺少 conf/lib/deploy.py（服务端组件未安装？）"
+  _slug="$(printf '%s' "${DOMAIN:-$PRESET}" | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9.-]/-/g;s/^[-.]*//;s/[-.]*$//')"
+  [[ -n "$_slug" ]] || _slug="site"
+  _spec="$(python3 -c 'import json,sys;print(json.dumps({"domain":sys.argv[1],"port":int(sys.argv[2]),"transport":"xhttp","path":"/","slug":sys.argv[3],"dry_run":True},ensure_ascii=False))' \
+    "$DOMAIN" "${PORTS[0]}" "$_slug")"
+  _r=""; _rc=0
+  if _r="$(python3 "$_dp" --apply-plan-json "$_spec" 2>"$WORK/nginx-pre.err")"; then _rc=0; else _rc=$?; fi
+  _ok="$(python3 -c 'import json,sys
+try: print(json.loads(sys.argv[1]).get("ok"))
+except Exception: print(False)' "${_r:-{\}}")"
+  if [[ "$_ok" != "True" ]]; then
+    _msg="$(python3 -c 'import json,sys
+try: print(json.loads(sys.argv[1]).get("message") or "nginx 预检失败")
+except Exception: print("nginx 预检失败")' "${_r:-{\}}")"
+    log "$(cat "$WORK/nginx-pre.err" 2>/dev/null)"
+    _finish 0 "$(case "$_rc" in 3) echo UNSUPPORTED;; 4) echo CONFLICT;; 6) echo NEED_MANUAL;; *) echo INTERNAL;; esac)" "$_msg" "$(case "$_rc" in 3|4|6|2) echo "$_rc";; *) echo 1;; esac)"
+  fi
 fi
 
 # ---------------------------------------------------------------- 执行
@@ -646,7 +680,7 @@ fi
 # ---------------------------------------------------------------- CDN
 if [[ "$CDN_MODE" == "off" ]]; then
   printf '%s' '{"mode":"off","applied":false,"reason":""}' >"$WORK/cdn.json"
-else
+elif [[ "$CDN_MODE" == "argo" ]]; then
   _port0="$(python3 - "$WORK/nodes.jsonl" <<'PY'
 import json, sys
 lines = [json.loads(x) for x in open(sys.argv[1], encoding="utf-8") if x.strip()]
@@ -659,6 +693,45 @@ print(json.dumps({"mode": "argo", "applied": False,
                   "upstream": "127.0.0.1:%s" % sys.argv[1],
                   "reason": "隧道与域名回写由 PCC 负责"}, ensure_ascii=False))
 PY
+else
+  # --cdn nginx：建好节点后调用 deploy.apply_plan()（内部转 nginx_apply 的
+  # apply_managed_site；生成/校验/备份/reload 全在那一个真源里）。
+  _dp="$HERE/conf/lib/deploy.py"
+  [[ -f "$_dp" ]] || _fail 3 UNSUPPORTED "缺少 conf/lib/deploy.py（服务端组件未安装？）"
+  _info="$(python3 - "$WORK/nodes.jsonl" <<'PY'
+import json, sys
+lines = [json.loads(x) for x in open(sys.argv[1], encoding="utf-8") if x.strip()]
+n = lines[0] if lines else {}
+print(json.dumps({"port": n.get("port"), "transport": n.get("transport") or "xhttp",
+                  "path": n.get("path") or "/", "tag": n.get("tag") or ""},
+                 ensure_ascii=False))
+PY
+)"
+  _port0="$(python3 -c 'import json,sys;print(json.loads(sys.argv[1]).get("port") or "")' "$_info")"
+  _tr0="$(python3 -c 'import json,sys;print(json.loads(sys.argv[1]).get("transport") or "xhttp")' "$_info")"
+  _path0="$(python3 -c 'import json,sys;print(json.loads(sys.argv[1]).get("path") or "/")' "$_info")"
+  _slug="$(printf '%s' "${DOMAIN:-$PRESET}" | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9.-]/-/g;s/^[-.]*//;s/[-.]*$//')"
+  [[ -n "$_slug" ]] || _slug="site"
+  _spec="$(python3 -c 'import json,sys;print(json.dumps({"domain":sys.argv[1],"port":int(sys.argv[2]),"transport":sys.argv[3],"path":sys.argv[4],"slug":sys.argv[5]},ensure_ascii=False))' \
+    "$DOMAIN" "$_port0" "$_tr0" "$_path0" "$_slug")"
+  _r=""; _rc=0
+  if _r="$(python3 "$_dp" --apply-plan-json "$_spec" 2>"$WORK/nginx.err")"; then _rc=0; else _rc=$?; fi
+  [[ -n "$_r" ]] || _r='{"ok":false,"code":"INTERNAL","message":"deploy.py 无输出"}'
+  python3 - "$_r" "$_port0" "$WORK" <<'PY'
+import json, sys
+r = json.loads(sys.argv[1]); port = sys.argv[2]; work = sys.argv[3]
+r["upstream"] = "127.0.0.1:%s" % port
+json.dump(r, open(work + "/cdn.json", "w", encoding="utf-8"), ensure_ascii=False)
+PY
+  if [[ "$_rc" -ne 0 || "$(python3 -c 'import json,sys;print(json.loads(sys.argv[1]).get("ok"))' "$_r")" != "True" ]]; then
+    _msg="$(python3 -c 'import json,sys;print(json.loads(sys.argv[1]).get("message") or "nginx 配置失败")' "$_r")"
+    log "$(cat "$WORK/nginx.err" 2>/dev/null)"
+    _code="$(case "$_rc" in 3) echo UNSUPPORTED;; 4) echo CONFLICT;; 6) echo NEED_MANUAL;; 2) echo INVALID_ARGUMENT;; *) echo INTERNAL;; esac)"
+    if (( _had_err )); then
+      _add_error "" "$_msg" "$_code"
+    fi
+    _finish 0 "$_code" "$_msg" "$(case "$_rc" in 3|4|6|2) echo "$_rc";; *) echo 1;; esac)"
+  fi
 fi
 
 # ---------------------------------------------------------------- 收尾

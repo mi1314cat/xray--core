@@ -226,6 +226,117 @@ if grep -q 'server[[:space:]]*{' "$IPS"; then
 else
   pass "install-preset.sh 没有自己拼 nginx 片段"
 fi
+if grep -q 'apply-plan-json' "$IPS" && grep -q 'pcc-managed' "$HERE/conf/lib/nginx_apply.py"; then
+  pass "nginx 写入只经 deploy.py→nginx_apply.py（pcc-managed 标记）"
+else
+  fail "nginx 写入没有走 nginx_apply.py 单一真源"
+fi
+
+# ---------------------------------------------------------------- ⑨-⑫ CDN
+group "⑨ --cdn nginx：没有 nginx 必须退 3"
+if (( REAL )); then
+  env -u NGINX_CONF_ROOTS -u PCC_NGINX_BIN PCC_NGINX_MODE=none \
+    bash "$IPS" --json --preset socks --tag-prefix chknone --domain no-nginx.test \
+      --cdn nginx >"$TMP/non.out" 2>"$TMP/non.err"; rc=$?
+  [[ $rc -eq 3 ]] && pass "没有 nginx 退 3" || fail "没有 nginx 退出码 $rc（期望 3）"
+  python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));sys.exit(0 if d.get("ok") is False else 1)' \
+    "$TMP/non.out" 2>/dev/null && pass "回执 ok:false" || fail "回执不是 ok:false"
+  [[ "$(json_get "$TMP/non.out" '(d.get("data") or {}).get("count")')" == "0" ]] && \
+    pass "预检失败时不建节点（count=0）" || fail "没有 nginx 却先建了节点"
+else
+  skip "没有 nginx 的断言（无内核）"
+fi
+
+group "⑩ --cdn nginx：pcc-managed 标记 + nginx -t 通过"
+if (( REAL )); then
+  NGX="$TMP/ngx"; mkdir -p "$NGX/conf.d" "$NGX/bin" "$NGX/backups"
+  printf 'server { listen 80; server_name old.example; }\n' >"$NGX/conf.d/old.conf"
+  cat >"$NGX/bin/nginx" <<'NGXEOF'
+#!/usr/bin/env bash
+echo "$@" >> "$FAKE_NGINX_LOG"
+case "$*" in
+  *-t*) exit 0 ;;
+  *-s*reload*) exit 0 ;;
+esac
+exit 0
+NGXEOF
+  chmod +x "$NGX/bin/nginx"
+  env NGINX_CONF_ROOTS="$NGX/conf.d" PCC_NGINX_BIN="$NGX/bin/nginx" \
+      PCC_NGINX_BACKUP_DIR="$NGX/backups" FAKE_NGINX_LOG="$NGX/nginx.log" \
+      bash "$IPS" --json --preset socks --tag-prefix chkngx --domain nginx-check.test \
+        --cdn nginx >"$TMP/ngx.out" 2>"$TMP/ngx.err"; rc=$?
+  [[ $rc -eq 0 ]] && pass "--cdn nginx 退出码 0" || fail "--cdn nginx 退出码 $rc（$(tail -2 "$TMP/ngx.err" | tr '\n' ' ')）"
+  SNIP="$NGX/conf.d/pcc-nginx-check.test.conf"
+  [[ -f "$SNIP" ]] && pass "写出的片段存在: $(basename "$SNIP")" || fail "片段不存在: $SNIP"
+  [[ "$(head -1 "$SNIP" 2>/dev/null)" == "# pcc-managed: nginx-check.test v1" ]] && \
+    pass "首行是 # pcc-managed 标记" || fail "首行不是 pcc-managed 标记：$(head -1 "$SNIP" 2>/dev/null)"
+  grep -q -- '-t' "$NGX/nginx.log" 2>/dev/null && pass "nginx -t 被调用" || fail "没有调用 nginx -t"
+  [[ "$(json_get "$TMP/ngx.out" '((d.get("data") or {}).get("cdn") or {}).get("applied")')" == "True" ]] && \
+    pass "回执 cdn.applied=true" || fail "回执 cdn.applied 不是 true"
+  # 卸载：只删带标记的那一个
+  env NGINX_CONF_ROOTS="$NGX/conf.d" PCC_NGINX_BIN="$NGX/bin/nginx" \
+      PCC_NGINX_BACKUP_DIR="$NGX/backups" FAKE_NGINX_LOG="$NGX/nginx.log" \
+      bash "$IPS" --json --cdn-remove nginx-check.test >"$TMP/rm.out" 2>"$TMP/rm.err"; rc=$?
+  [[ $rc -eq 0 && ! -f "$SNIP" ]] && pass "--cdn-remove 只删掉 pcc-managed 片段" \
+    || fail "--cdn-remove 失败（rc=$rc, exists=$([[ -f "$SNIP" ]] && echo yes || echo no)）"
+  [[ -f "$NGX/conf.d/old.conf" ]] && pass "别人的 old.conf 没被删" || fail "--cdn-remove 误删了别人的文件"
+else
+  skip "nginx 片段断言（无内核）"
+fi
+
+group "⑪ nginx -t 失败：删片段 + 恢复备份 + 绝不 reload"
+if (( REAL )); then
+  NGXF="$TMP/ngxf"; mkdir -p "$NGXF/conf.d" "$NGXF/bin" "$NGXF/backups"
+  printf 'server { listen 80; server_name old-fail.example; }\n' >"$NGXF/conf.d/sentinel.conf"
+  cat >"$NGXF/bin/nginx" <<'NGXEOF'
+#!/usr/bin/env bash
+echo "$@" >> "$FAKE_NGINX_LOG"
+case "$*" in
+  *-t*)
+    if ls "$FAKE_NGX_ROOT"/pcc-*.conf >/dev/null 2>&1; then
+      echo "fake nginx: intentionally bad config" >&2
+      exit 1
+    fi
+    exit 0 ;;
+  *-s*reload*) echo RELOAD >> "$FAKE_NGINX_LOG"; exit 0 ;;
+esac
+exit 0
+NGXEOF
+  chmod +x "$NGXF/bin/nginx"
+  env NGINX_CONF_ROOTS="$NGXF/conf.d" PCC_NGINX_BIN="$NGXF/bin/nginx" \
+      PCC_NGINX_BACKUP_DIR="$NGXF/backups" FAKE_NGINX_LOG="$NGXF/nginx.log" \
+      FAKE_NGX_ROOT="$NGXF/conf.d" \
+      bash "$IPS" --json --preset socks --tag-prefix chkfail --domain nginx-fail.test \
+        --cdn nginx >"$TMP/fail.out" 2>"$TMP/fail.err"; rc=$?
+  [[ $rc -eq 6 ]] && pass "nginx -t 失败退 6" || fail "nginx -t 失败退出码 $rc（期望 6）"
+  [[ ! -f "$NGXF/conf.d/pcc-nginx-fail.test.conf" ]] && pass "坏片段已删除" \
+    || fail "坏片段没有删除"
+  [[ -f "$NGXF/conf.d/sentinel.conf" ]] && pass "备份里的 sentinel.conf 还在" \
+    || fail "备份恢复失败，sentinel.conf 丢了"
+  grep -q 'RELOAD' "$NGXF/nginx.log" 2>/dev/null && fail "nginx -t 失败后仍然 reload 了" \
+    || pass "没有 reload"
+else
+  skip "nginx -t 失败断言（无内核）"
+fi
+
+group "⑫ --cdn argo：不启动隧道进程，applied=false"
+if (( REAL )); then
+  before_cf="$(pgrep -fc cloudflared 2>/dev/null || true)"
+  [[ -z "$before_cf" ]] && before_cf=0
+  env -u PCC_NGINX_MODE bash "$IPS" --json --preset socks --tag-prefix chkargo \
+      --cdn argo >"$TMP/argo.out" 2>"$TMP/argo.err"; rc=$?
+  after_cf="$(pgrep -fc cloudflared 2>/dev/null || true)"
+  [[ -z "$after_cf" ]] && after_cf=0
+  [[ $rc -eq 0 ]] && pass "--cdn argo 退出码 0" || fail "--cdn argo 退出码 $rc"
+  [[ "$(json_get "$TMP/argo.out" '((d.get("data") or {}).get("cdn") or {}).get("applied")')" == "False" ]] && \
+    pass "回执 cdn.applied=false" || fail "回执 cdn.applied 不是 false"
+  [[ "$(json_get "$TMP/argo.out" '((d.get("data") or {}).get("cdn") or {}).get("upstream")')" == 127.0.0.1:* ]] && \
+    pass "回执给了 upstream 127.0.0.1:<port>" || fail "回执缺 upstream"
+  [[ "$before_cf" == "$after_cf" ]] && pass "cloudflared 进程数前后一致（$before_cf）" \
+    || fail "cloudflared 进程数从 $before_cf 变成 $after_cf"
+else
+  skip "argo 断言（无内核）"
+fi
 
 # ---------------------------------------------------------------- 收尾
 printf '\n  通过 %d 项，失败 %d 项，跳过 %d 项\n' "$PASS" "$FAIL" "$SKIP"

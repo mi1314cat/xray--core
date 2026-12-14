@@ -53,6 +53,7 @@ nginx -t 是唯一的权威检查。写入成功但语法错了, 站点直接起
 """
 
 import argparse
+import contextlib
 import os
 import re
 import shutil
@@ -139,7 +140,8 @@ def nginx_cmd(docker=None):
     """返回能真正执行 nginx 命令的 argv 前缀。"""
     if docker:
         return ["docker", "exec", docker, "nginx"]
-    return ["nginx"]
+    # PCC_NGINX_BIN 只给测试/非标准安装用（宿主 nginx 不在 PATH 时）。
+    return [os.environ.get("PCC_NGINX_BIN") or "nginx"]
 
 
 def config_roots(docker=None):
@@ -1081,6 +1083,350 @@ def reload(nginx, docker, bak, path):
 
     print("[OK] 已写入并 reload 成功")
     return 0
+
+
+# ---------------------------------------------------------------- 独立托管站点
+#
+# install-preset.sh 的 `--cdn nginx` 要的是"**只写我们自己的文件**
+# conf.d/pcc-<slug>.conf，首行带 pcc-managed 标记"，而不是往用户站点里插
+# location。上面那套 apply() 是"插进已有 server 块"，这里补的是同一件事的
+# 另一种落点：
+#
+#   · 文件生命周期仍走**这一个真源**：探测容器/宿主、枚举现有站点、
+#     前置 nginx -t、备份、写入、后置 nginx -t、reload、失败回滚；
+#   · 生成的只是最小 server{}（listen 80 + location/path），不是另写一份 nginx
+#     管理逻辑 —— 备份目录、校验命令、容器执行、reload 全部复用本文件的函数；
+#   · 标记固定为 `# pcc-managed: <slug> v1`（契约 §9.1），卸载只删这个标记
+#     的文件；别人的配置一个字节都不碰。
+#
+# ★ 为什么不在 install-preset.sh 里拼这一段：拼一份就会和这里漂移（校验/回滚
+#   两套口径），而这正是本次 P0 要消灭的"第二份真源"。
+
+PCC_MANAGED_PREFIX = "# pcc-managed: "
+
+
+def _managed_site_text(domain, port, transport, path="/"):
+    p = norm_path(path)
+    if transport == "grpc":
+        loc = (
+            f"    location {p} {{\n"
+            f"        grpc_pass grpc://127.0.0.1:{port};\n"
+            f"    }}\n"
+        )
+    else:
+        loc = (
+            f"    location {p} {{\n"
+            f"        proxy_pass http://127.0.0.1:{port};\n"
+            f"        proxy_http_version 1.1;\n"
+            f"        proxy_set_header Host $host;\n"
+            f"        proxy_set_header X-Real-IP $remote_addr;\n"
+            f"        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
+            f"        proxy_set_header Upgrade $http_upgrade;\n"
+            f'        proxy_set_header Connection "upgrade";\n'
+            f"        proxy_read_timeout 3600s;\n"
+            f"    }}\n"
+        )
+    return (
+        f"# pcc-managed: {{slug}} v1\n"
+        f"# 由 install-preset.sh --cdn nginx 生成；卸载请用 --cdn-remove <slug>。\n"
+        f"server {{\n"
+        f"    listen 80;\n"
+        f"    server_name {domain};\n"
+        f"{loc}"
+        f"}}\n"
+    )
+
+
+def _managed_roots(docker):
+    """目标 conf.d 目录（容器内或宿主机）。"""
+    if docker:
+        rc, _ = _dexec(docker, ["sh", "-c", 'test -d /etc/nginx/conf.d'])
+        return ["/etc/nginx/conf.d"] if rc == 0 else []
+    roots = config_roots(None)
+    # 优先真正的 conf.d；没有就退回任意一个站点根（sites-enabled 也行）。
+    pref = [d for d in roots if d.rstrip("/").endswith("conf.d")]
+    return pref or roots
+
+
+def _managed_backup(root, docker, backup_root=None):
+    broot = (os.environ.get("PCC_NGINX_BACKUP_DIR") or backup_root
+             or "/var/backups/pcc-nginx")
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    bdir = os.path.join(broot, f"{stamp}-{os.getpid()}")
+    os.makedirs(bdir, exist_ok=True)
+    if docker:
+        r = subprocess.run(["docker", "cp", f"{docker}:{root}/.", bdir],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            raise OSError((r.stderr or r.stdout or "docker cp 失败").strip())
+    else:
+        dst = os.path.join(bdir, "conf.d")
+        shutil.copytree(root, dst, dirs_exist_ok=True)
+    return bdir
+
+
+def _managed_restore(bdir, root, docker):
+    if docker:
+        subprocess.run(["docker", "cp", f"{bdir}/.", f"{docker}:{root}"],
+                       capture_output=True, text=True)
+    else:
+        src = os.path.join(bdir, "conf.d")
+        if os.path.isdir(src):
+            shutil.copytree(src, root, dirs_exist_ok=True)
+
+
+def _managed_file_marker(path, docker):
+    try:
+        raw = c_read(path, docker).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    return raw.splitlines()[0].strip() if raw.splitlines() else ""
+
+
+def apply_managed_site(domain, port, transport="xhttp", path="/", slug=None,
+                       docker=None, dry_run=False, backup_root=None):
+    """给 install-preset 用的"独立托管站点"入口（返回 dict，不抛异常）。
+
+    返回键：ok/code/message/host/snippet/existing_sites/conflicts/backup/
+            verify/reason
+    """
+    def _fail(code, message, **kw):
+        d = {"ok": False, "code": code, "message": message,
+             "host": ("docker" if docker else "host"), "snippet": "",
+             "existing_sites": kw.get("existing_sites", []),
+             "conflicts": kw.get("conflicts", []),
+             "backup": kw.get("backup", ""), "verify": {},
+             "reason": kw.get("reason", ""), "applied": False}
+        return d
+
+    mode = (os.environ.get("PCC_NGINX_MODE")
+            or os.environ.get("NGINX_MODE") or "auto").strip().lower()
+    if mode == "none":
+        return _fail("UNSUPPORTED", "本机没有可用的 nginx（PCC_NGINX_MODE=none）")
+    if mode not in ("auto", "host", "docker"):
+        return _fail("INVALID_ARGUMENT", f"未知 NGINX_MODE: {mode}")
+
+    explicit_roots = bool(os.environ.get("NGINX_CONF_ROOTS"))
+    if docker is None and mode != "host" and not explicit_roots:
+        docker = probe_docker()
+    if docker is None and mode == "docker":
+        return _fail("UNSUPPORTED", "指定了 NGINX_MODE=docker，但没有找到 nginx 容器")
+
+    if docker is None:
+        ngx_bin = os.environ.get("PCC_NGINX_BIN") or shutil.which("nginx")
+        if not ngx_bin:
+            return _fail("UNSUPPORTED",
+                         "本机没有可用的 nginx：PATH 里没有 nginx，也没有 nginx 容器")
+        # 宿主 nginx 的常规形态；测试/非标准安装用 NGINX_CONF_ROOTS + PCC_NGINX_BIN。
+        if not explicit_roots and not os.path.isfile("/etc/nginx/nginx.conf"):
+            return _fail("UNSUPPORTED",
+                         "本机没有可用的 nginx：/etc/nginx/nginx.conf 不存在")
+    roots = _managed_roots(docker)
+    if not roots:
+        return _fail("UNSUPPORTED",
+                     "找不到可写的 nginx conf.d 目录"
+                     + ("（容器里没有 /etc/nginx/conf.d）" if docker else ""))
+    root = roots[0]
+    slug = (slug or domain or "").strip().lower()
+    slug = re.sub(r"[^a-z0-9.-]+", "-", slug).strip("-.") or "site"
+    fname = f"pcc-{slug}.conf"
+    target = f"{root.rstrip('/')}/{fname}"
+    marker = f"{PCC_MANAGED_PREFIX}{slug} v1"
+
+    sites = list_sites(docker)
+    existing = [{"file": f, "server_name": sn} for f, sn in sites]
+
+    # 同名 server_name 已存在 -> 冲突；只有"我们自己的同一个 slug"可以覆盖。
+    conflicts = []
+    for f, sn in sites:
+        names = [x for x in str(sn or "").split() if x]
+        if domain and domain in names:
+            mine = (os.path.basename(f) == fname
+                    and _managed_file_marker(f, docker).startswith(marker))
+            if not mine:
+                conflicts.append({"file": f, "server_name": sn})
+    if conflicts:
+        return _fail("CONFLICT",
+                     f"server_name {domain} 已存在于 {len(conflicts)} 个文件；不合并、不覆盖",
+                     existing_sites=existing, conflicts=conflicts)
+
+    body = _managed_site_text(domain, port, transport, path)
+    body = body.replace("# pcc-managed: {slug} v1", marker)
+    data = body.encode("utf-8")
+
+    try:
+        old = c_read(target, docker)
+    except OSError:
+        old = b""
+    if old == data:
+        return {"ok": True, "code": "OK", "message": "unchanged",
+                "host": ("docker" if docker else "host"), "snippet": target,
+                "existing_sites": existing, "conflicts": [], "backup": "",
+                "verify": {}, "reason": "", "applied": True}
+
+    if dry_run:
+        return {"ok": True, "code": "OK", "message": "dry-run",
+                "host": ("docker" if docker else "host"), "snippet": target,
+                "existing_sites": existing, "conflicts": [], "backup": "",
+                "verify": {}, "reason": "", "applied": False}
+
+    # ---- 前置校验：现有配置本来就坏 -> 什么都不写 ----
+    ok, why = nginx_precheck("-t", docker, required=True)
+    if not ok:
+        return _fail("NEED_MANUAL",
+                     "现有 nginx 配置就没通过 nginx -t，未写任何文件：\n" + why,
+                     existing_sites=existing)
+
+    # ---- a. 备份目标目录 ----
+    try:
+        bdir = _managed_backup(root, docker, backup_root)
+    except Exception as e:                                  # noqa: BLE001
+        return _fail("NEED_MANUAL", f"备份 nginx 配置失败，未写任何文件：{e}",
+                     existing_sites=existing)
+
+    # ---- b. 写片段 ----
+    try:
+        c_write(target, data, docker)
+    except Exception as e:                                  # noqa: BLE001
+        try:
+            c_remove(target, docker)
+        except Exception:                                   # noqa: BLE001
+            pass
+        return _fail("NEED_MANUAL", f"写 nginx 片段失败（已删除半截文件）：{e}",
+                     existing_sites=existing, backup=bdir)
+
+    # ---- c. nginx -t；失败：删片段 + 恢复备份，绝不 reload ----
+    t = subprocess.run(nginx_cmd(docker) + ["-t"], capture_output=True, text=True)
+    if t.returncode != 0:
+        detail = (t.stderr or t.stdout or "").strip()
+        try:
+            c_remove(target, docker)
+        except Exception:                                   # noqa: BLE001
+            pass
+        _managed_restore(bdir, root, docker)
+        return _fail("NEED_MANUAL",
+                     "nginx -t 不通过：已删除刚写的片段、恢复备份，**没有 reload**\n"
+                     + "\n".join(detail.splitlines()[:8]),
+                     existing_sites=existing, backup=bdir,
+                     reason="nginx_test_failed")
+
+    # ---- d. reload（复用本文件的 reload：校验 + reload + 失败回滚） ----
+    with contextlib.redirect_stdout(sys.stderr):
+        rc = reload("-t", docker, "", target)
+    if rc != 0:
+        try:
+            c_remove(target, docker)
+        except Exception:                                   # noqa: BLE001
+            pass
+        _managed_restore(bdir, root, docker)
+        return _fail("NEED_MANUAL",
+                     "nginx reload 失败：已删除片段并恢复备份",
+                     existing_sites=existing, backup=bdir,
+                     reason="nginx_reload_failed")
+
+    # ---- e. 回读 HTTP 状态（失败只 warn，不改退出码） ----
+    verify = {}
+    try:
+        r = subprocess.run(
+            ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
+             "--max-time", "5", "-H", f"Host: {domain}", "http://127.0.0.1/"],
+            capture_output=True, text=True, timeout=10)
+        code = (r.stdout or "").strip()
+        if code:
+            verify["http_code"] = int(code) if code.isdigit() else code
+        else:
+            verify["error"] = (r.stderr or "curl 无输出").strip()[:200]
+    except Exception as e:                                  # noqa: BLE001
+        verify["error"] = str(e)[:200]
+
+    reason = ""
+    if transport in ("tcp", "raw"):
+        reason = ("节点传输是裸 TCP/REALITY，HTTP location 反代无法承载；"
+                  "片段已写入并 reload，但这个入口不可用（需要 stream{} 或改用 "
+                  "ws/xhttp/grpc）")
+    return {"ok": True, "code": "OK", "message": "installed",
+            "host": ("docker" if docker else "host"), "snippet": target,
+            "existing_sites": existing, "conflicts": [], "backup": bdir,
+            "verify": verify, "reason": reason, "applied": True}
+
+
+def remove_managed_site(slug, docker=None, dry_run=False, backup_root=None):
+    """删除 install-preset 建的 `pcc-<slug>.conf`（只认首行标记）。
+
+    返回与 apply_managed_site 同形的 dict。没有这个文件时 ok=True,
+    removed=False（幂等卸载，不算失败）。
+    """
+    def _fail(code, message, **kw):
+        return {"ok": False, "code": code, "message": message,
+                "host": ("docker" if docker else "host"), "snippet": "",
+                "removed": False, "existing_sites": kw.get("existing_sites", []),
+                "backup": kw.get("backup", ""), "reason": kw.get("reason", "")}
+
+    mode = (os.environ.get("PCC_NGINX_MODE")
+            or os.environ.get("NGINX_MODE") or "auto").strip().lower()
+    if mode == "none":
+        return _fail("UNSUPPORTED", "本机没有可用的 nginx（PCC_NGINX_MODE=none）")
+    explicit_roots = bool(os.environ.get("NGINX_CONF_ROOTS"))
+    if docker is None and mode != "host" and not explicit_roots:
+        docker = probe_docker()
+    if docker is None:
+        ngx_bin = os.environ.get("PCC_NGINX_BIN") or shutil.which("nginx")
+        if not ngx_bin:
+            return _fail("UNSUPPORTED",
+                         "本机没有可用的 nginx：PATH 里没有 nginx，也没有 nginx 容器")
+        if not explicit_roots and not os.path.isfile("/etc/nginx/nginx.conf"):
+            return _fail("UNSUPPORTED",
+                         "本机没有可用的 nginx：/etc/nginx/nginx.conf 不存在")
+    roots = _managed_roots(docker)
+    if not roots:
+        return _fail("UNSUPPORTED", "找不到 nginx conf.d 目录")
+    root = roots[0]
+    slug = (slug or "").strip().lower()
+    slug = re.sub(r"[^a-z0-9.-]+", "-", slug).strip("-.") or "site"
+    marker = f"{PCC_MANAGED_PREFIX}{slug} v1"
+    target = f"{root.rstrip('/')}/pcc-{slug}.conf"
+    existing = [{"file": f, "server_name": sn} for f, sn in list_sites(docker)]
+    try:
+        first = _managed_file_marker(target, docker)
+    except OSError:
+        first = ""
+    if first != marker:
+        return {"ok": True, "code": "OK", "message": "not-managed-not-found",
+                "host": ("docker" if docker else "host"), "snippet": target,
+                "removed": False, "existing_sites": existing, "backup": "",
+                "reason": ""}
+    if dry_run:
+        return {"ok": True, "code": "OK", "message": "dry-run",
+                "host": ("docker" if docker else "host"), "snippet": target,
+                "removed": False, "existing_sites": existing, "backup": "",
+                "reason": ""}
+    try:
+        bdir = _managed_backup(root, docker, backup_root)
+    except Exception as e:                                  # noqa: BLE001
+        return _fail("NEED_MANUAL", f"备份 nginx 配置失败，未删任何文件：{e}",
+                     existing_sites=existing)
+    try:
+        c_remove(target, docker)
+    except Exception as e:                                  # noqa: BLE001
+        return _fail("NEED_MANUAL", f"删除 nginx 片段失败：{e}",
+                     existing_sites=existing, backup=bdir)
+    t = subprocess.run(nginx_cmd(docker) + ["-t"], capture_output=True, text=True)
+    if t.returncode != 0:
+        _managed_restore(bdir, root, docker)
+        return _fail("NEED_MANUAL", "删除后 nginx -t 不通过，已恢复备份，**没有 reload**",
+                     existing_sites=existing, backup=bdir,
+                     reason="nginx_test_failed")
+    with contextlib.redirect_stdout(sys.stderr):
+        _rrc = reload("-t", docker, "", target)
+    if _rrc != 0:
+        _managed_restore(bdir, root, docker)
+        return _fail("NEED_MANUAL", "删除后 reload 失败，已恢复备份",
+                     existing_sites=existing, backup=bdir,
+                     reason="nginx_reload_failed")
+    return {"ok": True, "code": "OK", "message": "removed",
+            "host": ("docker" if docker else "host"), "snippet": target,
+            "removed": True, "existing_sites": existing, "backup": bdir,
+            "reason": ""}
 
 
 # ---------------------------------------------------------------- 主流程
