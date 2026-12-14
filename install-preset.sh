@@ -173,6 +173,134 @@ _preset_map() { # <name> -> "proto kidx security"
   esac
 }
 
+# 内建预设名全集（顺序 = `--list-presets` 的展示顺序）。
+# 加预设时同时补 _preset_map 与本表，否则分组会漏项。
+_preset_names() {
+  printf '%s\n' \
+    vless-reality vless-reality-pq vless-xhttp-tls vless-xhttp-tls-ech \
+    vless-xhttp-reality trojan-reality vmess-xhttp-tls shadowsocks-reality \
+    hysteria2 socks http
+}
+
+# 单档的展示注解：需不需要域名/证书、能不能挂 CDN、建议 tier。
+# ★ 这是**展示文案**，不是判据：真判据在内核 conf/lib/preset.sh 的
+#   _P_TIERS_table（core/cdn/compat/special）。两者不一致时以内核为准。
+_preset_note() {
+  case "$1" in
+    vless-reality)        echo "直连REALITY+Vision  免域名免证书  挂CDN:否  → tier=public" ;;
+    vless-reality-pq)     echo "直连+后量子ML-KEM   免域名免证书  挂CDN:否  → tier=public" ;;
+    vless-xhttp-tls)      echo "XHTTP+TLS(CDN主推)  要域名要证书  挂CDN:是  → tier=loopback(回源)" ;;
+    vless-xhttp-tls-ech)  echo "XHTTP+TLS+ECH       要域名要证书  挂CDN:是  → tier=loopback(回源)" ;;
+    vless-xhttp-reality)  echo "REALITY+XHTTP分离   免域名免证书  挂CDN:否  → tier=public" ;;
+    trojan-reality)       echo "直连REALITY+Vision  免域名免证书  挂CDN:否  → tier=public" ;;
+    vmess-xhttp-tls)      echo "XHTTP+TLS(CDN)      要域名要证书  挂CDN:是  → tier=loopback(回源)" ;;
+    shadowsocks-reality)  echo "直连REALITY         免域名免证书  挂CDN:否  → tier=public" ;;
+    hysteria2)            echo "UDP+TLS(QUIC)       要域名要证书  挂CDN:否  → tier=public" ;;
+    socks)                echo "SOCKS5 无认证       ★内部:本机/内网代理 → tier=loopback" ;;
+    http)                 echo "HTTP 代理 无认证    ★内部:本机/内网代理 → tier=loopback" ;;
+    *)                    echo "-" ;;
+  esac
+}
+
+# 读一个只认大写 KV 的 conf 文件的某个键（不 source，和 _apply_conf 同口径）。
+_conf_value() { # <file> <KEY>
+  local f="$1" key="$2" line k v
+  [[ -f "$f" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "$line" =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]] || continue
+    k="${BASH_REMATCH[1]}"; v="${BASH_REMATCH[2]}"
+    [[ "$k" == "$key" ]] || continue
+    if [[ ${#v} -ge 2 ]]; then
+      if [[ "${v:0:1}" == '"' && "${v: -1}" == '"' ]]; then v="${v:1:${#v}-2}"
+      elif [[ "${v:0:1}" == "'" && "${v: -1}" == "'" ]]; then v="${v:1:${#v}-2}"; fi
+    fi
+    printf '%s' "$v"; return 0
+  done <"$f"
+  return 1
+}
+
+# 算三类分组，每行 "<组>\t<名字>\t<proto 序号 加密>\t<注解>"。
+# 唯一的分组判据来源，人类输出与 --json 都吃它，免得两边算得不一样。
+_preset_groups() {
+  local pf="$HERE/presets/profiles.conf" rec int name grp
+  rec="$(_conf_value "$pf" PROFILE_RECOMMENDED || true)"
+  int="$(_conf_value "$pf" INTERNAL || true)"
+  [[ -z "$rec" ]] && rec="$(_conf_value "$DEFAULTS" RECOMMENDED || true)"
+  [[ -z "$int" ]] && int="$(_conf_value "$DEFAULTS" INTERNAL || true)"
+  # 归一成 ",a,b,c," 便于整词匹配；空格与逗号都当分隔符
+  rec=",$(printf '%s' "$rec" | tr ', ' '\n\n' | tr '\n' ','),"
+  int=",$(printf '%s' "$int" | tr ', ' '\n\n' | tr '\n' ','),"
+  while [[ "$rec" == *",,"* ]]; do rec="${rec//,,/,}"; done
+  while [[ "$int" == *",,"* ]]; do int="${int//,,/,}"; done
+  for name in $(_preset_names); do
+    if [[ "$int" == *",$name,"* ]]; then grp="internal"
+    elif [[ "$rec" == *",$name,"* ]]; then grp="recommended"
+    else grp="advanced"; fi
+    printf '%s\t%s\t%s\t%s\n' "$grp" "$name" "$(_preset_map "$name")" "$(_preset_note "$name")"
+  done
+}
+
+# --list-presets（人类可读）：三类分组（推荐 / 高级 / 内部）。
+#   推荐 = profiles.conf 的 PROFILE_RECOMMENDED（回落 defaults.conf 的 RECOMMENDED）
+#   内部 = profiles.conf 的 INTERNAL（回落 defaults.conf 的 INTERNAL）
+#   高级 = 内建预设全集 − 推荐 − 内部（不单独维护名单，避免两份真源打架）
+# 用户最初问的"默认档里怎么有 socks"：socks/http 归到内部，默认不出现在推荐里。
+_list_presets() {
+  local grp name map note n=0 r=0 a=0 i=0
+  n=$(_preset_names | wc -l | tr -d ' ')
+  printf 'xray 内建预设 %s 个 —— 分三类（推荐 / 高级 / 内部）\n' "$n"
+  printf '名单真源: presets/profiles.conf (PROFILE_RECOMMENDED / INTERNAL)\n'
+  printf '档位判据: 内核 conf/lib/preset.sh 的 _P_TIERS_table (core/cdn/compat/special)\n'
+
+  printf '\n★ 推荐 recommended（默认档，普通用户只从这里选）\n'
+  while IFS=$'\t' read -r grp name map note; do
+    [[ "$grp" == "recommended" ]] || continue
+    r=$((r + 1)); printf '  %-20s %-22s %s\n' "$name" "$map" "$note"
+  done < <(_preset_groups)
+  [[ $r -eq 0 ]] && printf '  (空 —— profiles.conf 的 PROFILE_RECOMMENDED 没写东西)\n'
+
+  printf '\n· 高级 advanced（能用，但要懂参数；不进默认档）\n'
+  while IFS=$'\t' read -r grp name map note; do
+    [[ "$grp" == "advanced" ]] || continue
+    a=$((a + 1)); printf '  %-20s %-22s %s\n' "$name" "$map" "$note"
+  done < <(_preset_groups)
+  [[ $a -eq 0 ]] && printf '  (无)\n'
+
+  printf '\n⊘ 内部 internal（内部/特殊用途；默认装不到，要装请显式 --preset）\n'
+  while IFS=$'\t' read -r grp name map note; do
+    [[ "$grp" == "internal" ]] || continue
+    i=$((i + 1)); printf '  %-20s %-22s %s\n' "$name" "$map" "$note"
+  done < <(_preset_groups)
+  [[ $i -eq 0 ]] && printf '  (无)\n'
+
+  printf '\n合计 推荐 %s / 高级 %s / 内部 %s ＝ 内建 %s\n' "$r" "$a" "$i" "$n"
+  printf '下一步: install-preset.sh --preset <名字> [--tier loopback|public] [--cdn off|nginx|argo] [--dry-run]\n'
+  return 0
+}
+
+# --list-presets --json：stdout 只有一个 JSON 信封（和别的命令同规矩）
+_list_presets_json() {
+  _preset_groups | python3 -c '
+import json, sys
+g = {"recommended": [], "advanced": [], "internal": []}
+for ln in sys.stdin:
+    p = ln.rstrip("\n").split("\t")
+    if len(p) < 4:
+        continue
+    g[p[0]].append({"name": p[1], "map": p[2].strip(), "note": p[3].strip()})
+print(json.dumps({"ok": True, "code": "OK", "message": "list-presets",
+                  "data": {"project": "xray", "groups": g,
+                           "count": sum(len(v) for v in g.values()),
+                           "source": "presets/profiles.conf",
+                           "tier_source": "conf/lib/preset.sh:_P_TIERS_table"},
+                  "meta": {"schema": 1, "project": "xray"}},
+                 ensure_ascii=False, separators=(",", ":")))
+'
+  return 0
+}
+
 # 先放内建默认（最低优先级）
 PRESET="vless-reality"
 PROTO=""
@@ -204,7 +332,9 @@ _apply_conf() { # <file>；只认大写 KV + 注释，绝不 source（不执行�
     case "$k" in
       PRESET|PROTO|TIER|PORT|DOMAIN|TAG_PREFIX|COUNT|CDN_MODE|ON_EXIST)
         printf -v "$k" '%s' "$v" ;;
-      *) log "[警告] $f:$n 未知键 $k（只认 PRESET/PROTO/TIER/PORT/DOMAIN/TAG_PREFIX/COUNT/CDN_MODE/ON_EXIST）" ;;
+      # 分组名单（只给 --list-presets 用；不在建节点路径上消费）
+      RECOMMENDED|INTERNAL) ;;
+      *) log "[警告] $f:$n 未知键 $k（只认 PRESET/PROTO/TIER/PORT/DOMAIN/TAG_PREFIX/COUNT/CDN_MODE/ON_EXIST/RECOMMENDED/INTERNAL）" ;;
     esac
   done <"$f"
 }
@@ -215,7 +345,7 @@ _usage() {
                         [--domain D] [--tag-prefix S] [--tier loopback|public]
                         [--count N] [--cdn off|nginx|argo]
                         [--on-exist reuse|recreate] [--cdn-remove SLUG]
-                        [--dry-run] [--json] [--force] [-h|--help]
+                        [--dry-run] [--json] [--force] [--list-presets] [-h|--help]
 
   -f FILE            额外的默认值文件（覆盖 presets/defaults.conf）
   --preset NAME      内建预设名（vless-reality / vless-xhttp-tls / socks / http …）
@@ -233,13 +363,16 @@ _usage() {
                      同 tag 已存在时复用凭据（默认）或备份后删了重建
   --cdn-remove SLUG  只删除带 `# pcc-managed: <slug>` 标记的 nginx 片段
   --dry-run          只打印会做什么，不建/不改/不重启
+  --list-presets     列出内建预设，分「推荐 / 高级 / 内部」三类（退出码 0）
   --json             stdout 只有一个 JSON 信封；日志走 stderr
   --force            等价于 --on-exist recreate
   -h, --help         本帮助
 
-预设名：vless-reality / vless-reality-pq / vless-xhttp-tls /
+预设名：见 --list-presets。推荐档（默认该看的那几个）：
+        vless-reality / vless-reality-pq / vless-xhttp-tls /
         vless-xhttp-tls-ech / vless-xhttp-reality / trojan-reality /
-        vmess-xhttp-tls / shadowsocks-reality / hysteria2 / socks / http
+        vmess-xhttp-tls / shadowsocks-reality / hysteria2
+内部档（本地/内网代理，默认不推荐）：socks / http
 
 退出码：0 成功 / 2 参数错 / 3 不支持 / 4 冲突 / 6 需要人工 / 1 内部错
 USAGE
@@ -275,6 +408,9 @@ while [[ $# -gt 0 ]]; do
         CDN_REMOVE="$2"; shift 2 ;;
     --force) CLI[ON_EXIST]="recreate"; shift ;;
     --dry-run) CLI[DRY_RUN]="1"; shift ;;
+    --list-presets)
+      if [[ "$JSON" == "1" ]]; then _list_presets_json; else _list_presets; fi
+      exit 0 ;;
     --json) JSON=1; shift ;;
     -h|--help) _usage; exit 0 ;;
     *)

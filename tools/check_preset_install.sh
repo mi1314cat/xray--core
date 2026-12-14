@@ -340,6 +340,51 @@ else
   skip "argo 断言（无内核）"
 fi
 
+group "⑬ --list-presets：三类分组（推荐 / 高级 / 内部）"
+bash "$IPS" --list-presets >"$TMP/lp.out" 2>"$TMP/lp.err"; rc=$?
+[[ $rc -eq 0 ]] && pass "--list-presets 退出码 0" || fail "--list-presets 退出码 $rc（期望 0）"
+grep -q '推荐 recommended' "$TMP/lp.out" && pass "有「推荐」分组" || fail "缺「推荐」分组"
+grep -q '高级 advanced' "$TMP/lp.out" && pass "有「高级」分组" || fail "缺「高级」分组"
+grep -q '内部 internal' "$TMP/lp.out" && pass "有「内部」分组" || fail "缺「内部」分组"
+
+# socks/http 必须只在内部组：把输出按分组切开再分别查
+rec_block="$(sed -n '/推荐 recommended/,/高级 advanced/p' "$TMP/lp.out")"
+int_block="$(sed -n '/内部 internal/,/合计/p' "$TMP/lp.out")"
+if grep -qE '^  (socks|http)[[:space:]]' <<<"$rec_block"; then
+  fail "socks/http 出现在推荐组（用户最初的问题就是它）"
+else
+  pass "socks/http 不在推荐组"
+fi
+n_int=0
+grep -qE '^  socks[[:space:]]' <<<"$int_block" && n_int=$((n_int + 1))
+grep -qE '^  http[[:space:]]' <<<"$int_block" && n_int=$((n_int + 1))
+[[ $n_int -eq 2 ]] && pass "socks 与 http 都归在内部组" || fail "内部组里只有 $n_int 个（期望 2）"
+
+# 推荐条数必须等于 profiles.conf 的 PROFILE_RECOMMENDED 条数（防两份名单漂移）
+want_rec="$(sed -n 's/^PROFILE_RECOMMENDED="\(.*\)"$/\1/p' "$HERE/presets/profiles.conf" \
+            | tr ',' '\n' | grep -c .)"
+got_rec="$(grep -cE '^  [a-z]' <<<"$rec_block")"
+[[ "$want_rec" == "$got_rec" ]] && pass "推荐组条数 $got_rec = profiles.conf 的 $want_rec" \
+  || fail "推荐组 $got_rec 条，profiles.conf 写了 $want_rec 条（名单漂移）"
+
+# 内建预设全集里每一项都必须恰好出现在一个组（不漏不重）
+n_all="$(grep -cE '^  [a-z]' "$TMP/lp.out")"
+n_sum="$(sed -n 's/^合计 推荐 \([0-9]*\) \/ 高级 \([0-9]*\) \/ 内部 \([0-9]*\).*/\1+\2+\3/p' "$TMP/lp.out")"
+if [[ -n "$n_sum" ]]; then
+  [[ $(( n_sum )) -eq "$n_all" ]] && pass "三组之和 $n_all = 实际列出的行数（不漏不重）" \
+    || fail "三组之和 $(( n_sum )) ≠ 列出 $n_all 行"
+else
+  fail "输出里没有「合计 推荐 x / 高级 y / 内部 z」行"
+fi
+
+# --json 时 stdout 只能是 JSON（和别的命令同规矩）
+bash "$IPS" --json --list-presets >"$TMP/lp.json" 2>/dev/null; rc=$?
+if [[ $rc -eq 0 ]] && python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));sys.exit(0 if d.get("ok") and ((d.get("data") or {}).get("groups") or {}).get("recommended") else 1)' "$TMP/lp.json" 2>/dev/null; then
+  pass "--json --list-presets 是合法信封且 recommended 非空"
+else
+  fail "--json --list-presets 不是合法 JSON 信封"
+fi
+
 # ---------------------------------------------------------------- 收尾
 printf '\n  通过 %d 项，失败 %d 项，跳过 %d 项\n' "$PASS" "$FAIL" "$SKIP"
 if [[ $FAIL -eq 0 ]]; then
