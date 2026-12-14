@@ -2552,11 +2552,20 @@ F = []
 
 def fld(name, label, typ, default=None, required=False, group="basic",
         values=None, help="", advanced=False, secret=False, derived=False,
-        show_if=None, **extra):
+        show_if=None, value_labels=None, **extra):
     f = {"name": name, "label": label, "type": typ,
          "default": default, "required": required}
     if values is not None:
         f["values"] = values
+    # value_labels（可选）= 枚举值的**显示标签**，值本身不变（提交的仍是 values
+    # 里的原值）。只在 enum 上生效，不带它的枚举字段 JSON 形状与以前**逐字节
+    # 一致**（向后兼容）；只保留 values 里真有的键 —— 标签表与枚举对不上时宁可
+    # 让 UI 退回显示原值，也不许造出一个选不了/提交不了的下拉项。
+    if value_labels and typ == "enum" and values is not None:
+        _vl = {str(k): str(v) for k, v in value_labels.items()
+               if str(k) in [str(x) for x in values] and str(v).strip()}
+        if _vl:
+            f["value_labels"] = _vl
     f["group"] = group
     if show_if:
         f["show_if"] = show_if
@@ -2615,8 +2624,12 @@ fld("port", "监听端口", "port", group="basic",
          "\"实际开在 3xxxx\"之间会出现一个没人知道的差。")
 
 fld("tier", "接入方式", "enum", default="cdn", group="basic", values=["cdn", "nginx"],
+    value_labels={"cdn": "0.0.0.0（直连 / CDN 回源）",
+                  "nginx": "127.0.0.1（经 nginx 转发）"},
     help="★ 不是预置分档。cdn = Xray 监听 0.0.0.0，Cloudflare 回源到该端口；"
-         "nginx = 只监听 127.0.0.1，由 nginx 统一入口转发。取值为 mknode 的 case 白名单。")
+         "nginx = 只监听 127.0.0.1，由 nginx 统一入口转发。取值为 mknode 的 case 白名单。"
+         "☆ 下拉里显示的是**监听地址**（0.0.0.0 / 127.0.0.1），提交的值仍是 cdn / nginx ——"
+         "标签只影响显示，不改契约。")
 
 fld("tag", "节点名", "text", group="basic",
     help="片段名/文件名。留空 = x-<协议><两位编号>-<安全>[-CDN]。"
@@ -2655,12 +2668,18 @@ fld("key", "私钥文件", "path", default="", group="cert", advanced=True, secr
 #     ① 只在 TLS 入站上有意义（REALITY 有自己的 realitySettings.target）；
 #     ② 内核只对 VLESS/Trojan 实现（_fallbacks() 里对其它协议直接抛）；
 #     ③ 与 VLESS 会话加密 (decryption, ML-KEM) 内核级互斥。
-#   schema 的 show_if 只能表达第 ①条的一半（security==tls），其余由 create 报错。
+#   schema 的 show_if 只能表达第 ①条的一半（TLS 档），其余由 create 报错。
 # ★ fallback_name/alpn/path 三格是**占位**：生成器现在只发一条默认回落
 #   （dest/xver），所以它们标 wired=false，填非空值 create 会**拒绝**而不是
 #   静默丢弃（本项目最难查的缺陷就是"回执说有、配置里没有"）。
 if proto in ("vless", "trojan"):
-    _fb_show = {"security": ["tls"]}
+    # ★ 为什么按 **preset** 判而不是按 security: security/transport 是 derived
+    #   字段，前端表单（PCC `initialValues`/`toParams`）与 PCC 后端
+    #   （`effective_values`）都**不把 derived 放进联动求值** —— 写
+    #   `{"security": ["tls"]}` 的结果是这几个字段**永远不显示**（用户视角：
+    #   "回落那个选择根本没出现"）。preset 是内核给的普通枚举，且总有一个值，
+    #   所以用 tls 档的预置 id 表（与上面的 domain/cert 同一套写法）。
+    _fb_show = {"preset": tls_ids}
     # ★ 契约 R2-3 §3.3 的原文：多路回落是 type:"json" 的**数组字段**。
     #   type:"json" 是本轮新增的字段类型（PCC 侧同步支持），形状/键名钉死在
     #   §3.2，不自创：dest / name / alpn / path / xver。
@@ -2786,6 +2805,9 @@ data = {
         "notes": [
             "--tier 是**接入方式**(cdn|nginx)；presets[].tier 是**预置分档**"
             "(core|cdn|compat|special) —— 同名不同义，别混。",
+            "fields[].value_labels（可选，只出现在 enum 上）是给 UI 的**显示标签**："
+            "提交时仍然传 values 里的原值（如 tier 的 cdn / nginx，不许传标签文本）。"
+            "不带它的枚举字段形状与以前完全一致，读不到就按原值显示。",
             "derived 字段（transport/security/flow/enh）只读；create --params 传它们会 "
             "INVALID_ARGUMENT(2)：手改它们等于绕过预置表的组合白名单。",
             "default=null 表示\"内核自动\"（端口/凭据/节点名）：UI 显示 <自动>，不要提交。",

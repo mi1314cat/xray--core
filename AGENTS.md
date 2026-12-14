@@ -19,6 +19,7 @@ bash kctl.sh <命令> --json      # 单行 JSON 信封：{ok,code,message,data,m
 - `bash tools/check_routing_single.sh <confdir>`（routing 唯一性硬闸门）
 - `bash tools/check_fallback_local.sh`（fallbacks 多路，不联网）
 - `bash tools/check_stats_switch.sh`（stats 开关）
+- `bash tools/check_value_labels.sh`（schema 枚举的显示标签 `value_labels`，值不变）
 提交前总闸门：`bash tools/prepush_check.sh <候选目录>`。
 
 真机验证在**测试服务器**上做（`ssh <测试机>`），不要在开发工作站跑批量/长时间测试。
