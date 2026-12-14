@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ============================================================
-# tools/check_preset_install.sh — install-preset.sh 的契约门禁（§8 八条）
+# tools/check_preset_install.sh — install-preset.sh 的契约门禁
 #
+# §8 八条：
 # ① --help 退 0
 # ② 未知参数退 2（stderr 一行 unknown arg，stdout 仍是错误信封）
 # ③ --dry-run 不产生文件、不重启服务
@@ -10,6 +11,15 @@
 # ⑥ 幂等：连跑两次，第二次数目不变且 reused=true
 # ⑦ 失败路径：占用端口 → 退 4 且 ok:false
 # ⑧ 无系统接管：不写 iptables / ~/.bashrc，nginx 只经 nginx_apply.py 托管
+# §9 四条：⑨ --cdn nginx 没 nginx 退 3 ｜ ⑩ 片段带 pcc-managed + nginx -t
+#          ⑪ nginx -t 失败删片段/不 reload ｜ ⑫ --cdn argo 不起隧道
+# §10.5 五条（编号顺延为 ⑭–⑱，标题里标了契约条号）：
+# ⑭ [契约⑬] --profile 与 --preset 互斥 → 退 2
+# ⑮ [契约⑭] --list-profiles 列出 minimal/recommended/full 及组合
+# ⑯ [契约⑮] --profile recommended --dry-run 节点数 == profiles.conf 条数
+# ⑰ [契约⑯] 真装 recommended：逐节点核对 tag/协议/端口/监听地址 + config validate
+# ⑱ [契约⑰] 幂等：同 profile 连跑两次全部 reused=true、节点数不变
+# （⑬ 是 P5「--list-presets 三类分组」那组，占用了序号。）
 #
 # 真建节点在**沙箱安装根**里跑（复制仓库 conf + 指向已装内核的 xrayls），
 # 不写生产 conf、不重启生产服务；沙箱随 TMP 一起删掉。
@@ -70,6 +80,18 @@ else
 fi
 
 # ---------------------------------------------------------------- 沙箱
+# 建一个隔离的安装根：复制仓库 conf + 指向已装内核的 xrayls。
+make_sandbox() { # <dir>
+  local d="$1" f
+  mkdir -p "$d"
+  cp -a "$HERE/conf" "$d/conf"
+  cp -f "$HERE/VERSION" "$d/VERSION" 2>/dev/null || true
+  ln -sf "$XRAY_BIN" "$d/xrayls"
+  for f in /root/catmi/xray/install_info.env /root/catmi/catmi.env; do
+    [[ -f "$f" ]] && cp -f "$f" "$d/$(basename "$f")"
+  done
+}
+
 group "准备沙箱安装根"
 XRAY_BIN=""
 for c in /root/catmi/xray/xrayls /opt/xray/xrayls /usr/local/bin/xray "$(command -v xray 2>/dev/null || true)"; do
@@ -78,13 +100,7 @@ done
 REAL=0
 if [[ -n "$XRAY_BIN" && -d "$HERE/conf/lib" ]]; then
   BASE="$TMP/base"
-  mkdir -p "$BASE"
-  cp -a "$HERE/conf" "$BASE/conf"
-  cp -f "$HERE/VERSION" "$BASE/VERSION" 2>/dev/null || true
-  ln -sf "$XRAY_BIN" "$BASE/xrayls"
-  for f in /root/catmi/xray/install_info.env /root/catmi/catmi.env; do
-    [[ -f "$f" ]] && cp -f "$f" "$BASE/$(basename "$f")"
-  done
+  make_sandbox "$BASE"
   export XRAY_ROOT="$BASE" XRAY_BASE="$BASE"
   CONF="$BASE/conf"
   REAL=1
@@ -383,6 +399,174 @@ if [[ $rc -eq 0 ]] && python3 -c 'import json,sys;d=json.load(open(sys.argv[1]))
   pass "--json --list-presets 是合法信封且 recommended 非空"
 else
   fail "--json --list-presets 不是合法 JSON 信封"
+fi
+
+# ---------------------------------------------------------------- §10.5 profile
+# 契约 §10.5 的 5 条（⑬–⑰）。编号顺延：P5 的「--list-presets 三类分组」占 ⑬，
+# 所以这里排 ⑭–⑱，每条标题里标了对应的契约条号，方便和契约逐条对账。
+
+# profiles.conf 里某一档的成员（按文件顺序，一行一个）
+prof_members() { # <profile 小写名>
+  local key
+  key="PROFILE_$(printf '%s' "$1" | tr 'a-z' 'A-Z')"
+  sed -n "s/^${key}=\"\\(.*\\)\"\$/\\1/p" "$HERE/presets/profiles.conf" \
+    | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$'
+}
+prof_count() { prof_members "$1" | grep -c . ; }
+
+group "⑭ [契约⑬] --profile 与 --preset 互斥 → 退 2"
+bash "$IPS" --json --profile recommended --preset socks >"$TMP/pc.out" 2>"$TMP/pc.err"; rc=$?
+[[ $rc -eq 2 ]] && pass "同时给 --profile + --preset 退出码 2" \
+  || fail "同时给两者退出码 $rc（期望 2）"
+if python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));sys.exit(0 if d.get("ok") is False else 1)' "$TMP/pc.out" 2>/dev/null; then
+  pass "回执 ok:false（不替用户猜）"
+else
+  fail "回执不是 ok:false"
+fi
+printf 'PRESET=socks\n' >"$TMP/pf.conf"
+bash "$IPS" --json --profile recommended -f "$TMP/pf.conf" >"$TMP/pc2.out" 2>/dev/null; rc=$?
+[[ $rc -eq 2 ]] && pass "-f 里显式 PRESET + --profile 也退 2" \
+  || fail "-f 显式 PRESET + --profile 退出码 $rc（期望 2）"
+
+group "⑮ [契约⑭] --list-profiles 列出三档及组合"
+bash "$IPS" --list-profiles >"$TMP/lpro.out" 2>"$TMP/lpro.err"; rc=$?
+[[ $rc -eq 0 ]] && pass "--list-profiles 退出码 0" || fail "--list-profiles 退出码 $rc"
+for _p in minimal recommended full; do
+  grep -qE "^  ${_p}[[:space:]]" "$TMP/lpro.out" && pass "列出 profile $_p" \
+    || fail "没有列出 profile $_p"
+done
+_miss=0
+while IFS= read -r _m; do
+  grep -qF -- "$_m(" "$TMP/lpro.out" || _miss=$((_miss + 1))
+done < <(prof_members recommended)
+[[ $_miss -eq 0 ]] && pass "recommended 的 $(prof_count recommended) 个成员都出现在输出里" \
+  || fail "recommended 有 $_miss 个成员没出现在输出里"
+bash "$IPS" --json --list-profiles >"$TMP/lpro.json" 2>/dev/null; rc=$?
+if python3 - "$TMP/lpro.json" "$HERE/presets/profiles.conf" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+profs = {p["name"]: [m["preset"] for m in p["members"]] for p in doc["data"]["profiles"]}
+assert doc.get("ok") is True
+assert set(profs) >= {"minimal", "recommended", "full"}, profs
+conf = {}
+for ln in open(sys.argv[2], encoding="utf-8"):
+    ln = ln.strip()
+    if not ln.startswith("PROFILE_") or "=" not in ln:
+        continue
+    k, v = ln.split("=", 1)
+    conf[k[len("PROFILE_"):].lower()] = [x.strip() for x in v.strip('"').split(",") if x.strip()]
+for name, members in conf.items():
+    assert profs.get(name) == members, (name, profs.get(name), members)
+for name, members in profs.items():
+    assert not (set(members) & {"socks", "http"}), (name, members)
+PY
+then pass "--json 三档成员与 profiles.conf 逐项一致，且不含内部档"
+else fail "--json 的 profile 成员和 profiles.conf 对不上"; fi
+
+group "⑯ [契约⑮] --profile recommended --dry-run 节点数 == profiles.conf 条数"
+if (( REAL )); then
+  bash "$IPS" --json --dry-run --profile recommended >"$TMP/pdry.out" 2>"$TMP/pdry.err"; rc=$?
+  [[ $rc -eq 0 ]] && pass "dry-run 退出码 0" || fail "dry-run 退出码 $rc"
+  _want="$(prof_count recommended)"
+  if python3 - "$TMP/pdry.out" "$_want" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))["data"]
+nodes = d.get("nodes") or []
+assert len(nodes) == int(sys.argv[2]), (len(nodes), sys.argv[2])
+assert all(n.get("preset") for n in nodes), nodes
+assert not ({n["preset"] for n in nodes} & {"socks", "http"}), nodes
+PY
+  then pass "dry-run 计划了 $_want 个节点，每个都有 preset 且无内部档"
+  else fail "dry-run 节点数/内容与 profiles.conf 不符"; fi
+  [[ "$(json_get "$TMP/pdry.out" '(d.get("data") or {}).get("preset")')" == "None" ]] && \
+    pass "profile 模式回执 preset=null" || fail "profile 模式回执 preset 不是 null"
+else
+  skip "profile dry-run 断言（无内核）"
+fi
+
+group "⑰ [契约⑯] 真装 recommended：逐节点核对 tag/协议/端口/监听地址"
+if (( REAL )); then
+  # 独立沙箱：profile 的 4 档只和它自己比，不掺前面几条断言建出来的节点
+  PBASE="$TMP/pbase"
+  make_sandbox "$PBASE"
+  env XRAY_ROOT="$PBASE" XRAY_BASE="$PBASE" \
+    bash "$IPS" --json --profile recommended --domain example.com --tag-prefix chkprof \
+      >"$TMP/preal.out" 2>"$TMP/preal.err"; rc=$?
+  [[ $rc -eq 0 ]] && pass "真装 recommended 退出码 0" \
+    || fail "真装 recommended 退出码 $rc（$(tail -2 "$TMP/preal.err" | tr '\n' ' ')）"
+  if python3 - "$TMP/preal.out" "$HERE/presets/profiles.conf" <<'PY'
+import json, os, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+d = doc["data"]
+want = []
+for ln in open(sys.argv[2], encoding="utf-8"):
+    ln = ln.strip()
+    if ln.startswith('PROFILE_RECOMMENDED="'):
+        want = [x.strip() for x in ln.split("=", 1)[1].strip('"').split(",") if x.strip()]
+nodes = d.get("nodes") or []
+assert doc.get("ok") is True, doc
+assert d.get("profile") == "recommended", d.get("profile")
+assert d.get("preset") is None, d.get("preset")
+assert len(nodes) == len(want), (len(nodes), want)
+assert [n.get("preset") for n in nodes] == want, [n.get("preset") for n in nodes]
+assert d.get("skipped") == [], d.get("skipped")
+for n in nodes:
+    assert n.get("ok") is True and not n.get("err"), n
+    assert n.get("tag") == "chkprof-" + n["preset"], n.get("tag")
+    assert isinstance(n.get("port"), int) and 1 <= n["port"] <= 65535, n
+    cfg = n.get("config") or ""
+    assert cfg and os.path.isfile(cfg), (n.get("tag"), cfg)
+    ib = (json.load(open(cfg, encoding="utf-8")).get("inbounds") or [{}])[0]
+    assert (ib.get("listen") or "") == "127.0.0.1", (n.get("tag"), ib.get("listen"))
+assert len({n["port"] for n in nodes}) == len(nodes), "端口撞车"
+PY
+  then pass "$(prof_count recommended) 个节点 tag/preset/port/监听地址 全对，skipped 为空"
+  else fail "逐节点核对失败"; fi
+  # 协议必须和预设表一致（vless / hysteria2）
+  if python3 - "$TMP/preal.out" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))["data"]
+for n in d["nodes"]:
+    want = "hysteria2" if n["preset"] == "hysteria2" else "vless"
+    assert n.get("proto") == want, (n["preset"], n.get("proto"), want)
+PY
+  then pass "逐节点协议与预设表一致（vless / hysteria2）"
+  else fail "节点协议与预设表不一致"; fi
+  # 沙箱里内核能不能真的读这些片段
+  if env XRAY_ROOT="$PBASE" XRAY_BASE="$PBASE" \
+       bash "$KCTL" server config validate --json >"$TMP/pval.json" 2>/dev/null \
+     && python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));sys.exit(0 if d.get("ok") else 1)' "$TMP/pval.json"; then
+    pass "profile 装完后 config validate 通过"
+  else
+    fail "profile 装完后 config validate 不通过"
+  fi
+else
+  skip "profile 真装断言（无内核）"
+fi
+
+group "⑱ [契约⑰] 幂等：同 profile 连跑两次全部 reused"
+if (( REAL )); then
+  _n1="$(find "$PBASE/conf" -maxdepth 1 -name '*.json' | wc -l)"
+  _tags1="$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print(" ".join(sorted(n["tag"] for n in d["data"]["nodes"])))' "$TMP/preal.out" 2>/dev/null || true)"
+  env XRAY_ROOT="$PBASE" XRAY_BASE="$PBASE" \
+    bash "$IPS" --json --profile recommended --domain example.com --tag-prefix chkprof \
+      >"$TMP/preal2.out" 2>"$TMP/preal2.err"; rc=$?
+  _n2="$(find "$PBASE/conf" -maxdepth 1 -name '*.json' | wc -l)"
+  [[ $rc -eq 0 ]] && pass "第二次退出码 0" || fail "第二次退出码 $rc"
+  [[ "$_n1" == "$_n2" ]] && pass "第二次节点数不变（$_n1）" \
+    || fail "节点数由 $_n1 变成 $_n2"
+  if python3 - "$TMP/preal2.out" "$_tags1" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))["data"]
+nodes = d.get("nodes") or []
+assert nodes, nodes
+assert all(n.get("reused") is True for n in nodes), [n.get("reused") for n in nodes]
+assert " ".join(sorted(n["tag"] for n in nodes)) == sys.argv[2], (sys.argv[2], nodes)
+PY
+  then pass "第二次全部 reused=true 且 tag 集合不变"
+  else fail "第二次没有全部复用（reused/tag 不一致）"; fi
+else
+  skip "profile 幂等断言（无内核）"
 fi
 
 # ---------------------------------------------------------------- 收尾
