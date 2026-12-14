@@ -895,7 +895,9 @@ if cfg and os.path.isfile(cfg):
         ss = ib.get("streamSettings") or {}
         transport = ss.get("network") or "tcp"
         security = ss.get("security") or "none"
-        proto = ib.get("protocol") or proto
+        # 回执里的 proto 用**对外的协议名**（预设表口径，如 hysteria2），
+        # 不用片段里的内核协议名（hy2 片段写的是 "hysteria"，与 kctl/schema 不一致）
+        proto = proto or (ib.get("protocol") or "")
         dec = (ib.get("settings") or {}).get("decryption")
         enc = bool(dec and dec != "none")
         for k in ("xhttpSettings", "wsSettings", "httpupgradeSettings", "grpcSettings"):
