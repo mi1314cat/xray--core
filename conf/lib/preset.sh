@@ -309,6 +309,7 @@ vless:9 compat
 vless:10 core
 vless:11 cdn
 vless:12 special
+vless:13 compat
 trojan:1 core
 trojan:2 cdn
 trojan:3 compat
@@ -378,6 +379,10 @@ X_PRESETS=(
     "vless|tcp|tls|⑩ VLESS TCP + TLS + Vision|裸 TCP + TLS + XTLS Vision：不需要 REALITY 也能吃满 Vision 的 TLS-in-TLS 处理；仍建议优先 ①/②|vision"
     "vless|xhttp|reality|⑪ VLESS + REALITY + XHTTP|REALITY 的 XHTTP 形态，mode=auto（合流），CDN 可用；与 ⑥ 的上下行分离不同，按需选|xhttp-auto|none"
     "vless|grpc|reality|⑫ VLESS + REALITY + gRPC|REALITY 套 gRPC；只有明确需要 gRPC 时手选|none|none"
+    # 旧 Argo 兼容档：⑦ 只有 WS + TLS，没有 ML-KEM，PCC 的 Argo 入口按
+    # enh/decryption 判 enc 时只能看到 enc=false。第 6 列标 mlkem 后，建节点
+    # 会现生成 decryption，分享链接带 encryption=；WS 本身仍已弃用。
+    "vless|ws|tls|⑬ WS + TLS + 后量子（ML-KEM · 旧 Argo 兼容）|WS 已弃用，仅用于 CDN/旧客户端兼容；ENC 与 fallbacks 内核级互斥|mlkem"
     # ---------- Trojan ----------
     "trojan|tcp|reality|① 隐匿优先 · REALITY + Vision|裸 TCP + REALITY; Trojan 侧最抗 DPI 的组合"
     "trojan|xhttp|tls|② CDN 友好 · XHTTP + TLS|★ 官方主推传输; 可走 Cloudflare 橙云 (与 VLESS 口径一致)"

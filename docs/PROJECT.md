@@ -12,7 +12,7 @@ X-Panel 是一套 **Xray 核心的服务端管理面板 + 客户端工具链**�
 
 | 角色 | 入口 | 形态 |
 |---|---|---|
-| 服务端 | `xray-panel.sh`（12 项分组菜单） | 节点 / 分享 / 证书 / Nginx / DNS / 日志 / 体检 |
+| 服务端 | `xray-panel.sh`（8 项 kctl 薄壳菜单） | 节点 / 升级 / 服务与配置 / 日志 / 能力自检 / 按预设安装 |
 | 客户端 | `Client/bin/xbd`（argv 子命令 + 菜单 + Web 面板） | 拉订阅、选节点、起内核、浏览器拨号 |
 | 引导 | `install.sh` | **一个脚本 + 角色参数**（server / client / uninstall） |
 | 外部调用 | `kctl.sh` | PCC（kernelcli）用的 Core CLI 适配层，**不实现协议生成** |
@@ -105,7 +105,10 @@ XBD_PREFIX=/opt/xray-browser-dialer  # 客户端前缀（默认）
 ├── log/  out/  backup/core/
 ├── share-state/            # 服务器标识/旗帜缓存等
 ├── install_info.env
-└── kctl.sh                 # PCC 的 CLI 通道入口
+├── kctl.sh                 # PCC 的 CLI 通道入口
+├── install-preset.sh       # 无交互按档安装（--preset / --profile / --cdn）
+├── presets/                # defaults.conf / profiles.conf（整档组合名单）
+└── tools/check_preset_install.sh   # install-preset 契约门禁
 ```
 
 - 单元：`xrayls.service`，`ExecStart` 带 `-confdir <安装根>/conf`。
@@ -119,8 +122,8 @@ XBD_PREFIX=/opt/xray-browser-dialer  # 客户端前缀（默认）
 
 | 目标 | 命令 |
 |---|---|
-| 面板脚本 | `bash install.sh update-panel`，或面板 12 → 1 |
-| 内核 | 面板 7 → 1，或 `bash bin/xray_install.sh`（幂等，已最新则跳过下载，可直接当更新用） |
+| 面板脚本 | `bash install.sh update-panel`（面板已改为 kctl 薄壳，不再自带更新入口） |
+| 内核 | 面板 4 → 3（执行升级），或 `bash bin/xray_install.sh`（幂等，已最新则跳过下载，可直接当更新用） |
 | 客户端 | `bash install.sh client update`，或 `bash Client/l.sh` |
 | 客户端发布包 | 开发机跑 `bash Client/tools/make-release.sh`（重打 tar.gz/tar.xz + sha256，必须提交） |
 
@@ -174,6 +177,7 @@ XBD_PREFIX=/opt/xray-browser-dialer  # 客户端前缀（默认）
 | `bash tools/e2e_journey.sh` | 用户真实路径：建节点 → 分享链接 → 客户端配置，两条投影交叉核对 | `xray`、`openssl`（脚本自签证书）、可写 `/tmp` | 覆盖"服务端自测通、客户端投影漂移" |
 | `bash tools/port-check.sh` | 全局端口体检：冲突 / 悬空转发 / 缺失监听 / 被非代理进程占用 | `ss` 或 `/proc/net/*` | 只读 |
 | `bash tools/server-interactive-test.sh` | 服务端脚本交互回归 | `python3`/pty | — |
+| `bash tools/check_preset_install.sh` | `install-preset.sh` 契约：`--preset` / `--profile` / `--cdn` / `--json` / 幂等 / 无系统接管 | `bash`、`python3`、可选 `xray`（沙箱真建节点） | 真建节点在临时沙箱；本机只读可跑 `--help` / `--list-profiles` |
 | `bash tools/prepush_check.sh <候选目录> [测试目录]` | **组合闸门**：bash/python 语法、shellcheck -S error、SIGPIPE 早退管道、`__pycache__`/私钥/凭据泄漏、候选==被测、客户端发布包与源码一致、`check_libs.sh`、`ui_probe.py`、本机 `xray` | 上述全部 + 可选 `shellcheck` | 退出码 0 才允许推；非 0 **不要推** |
 | `bash Client/tools/selftest-*.sh` / `selftest-*.py` | 客户端：架构、兼容、分组、面板 DOM/CSS/鉴权、代理链路 | `python3`、`bash`、部分需 `xray`/浏览器 | 见 `Client/tools/` 文件名 |
 

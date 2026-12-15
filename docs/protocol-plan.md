@@ -1,7 +1,7 @@
 # 协议规划 —— 对标 SB 的「每个协议都有推荐搭配 + 自己逐项配」
 
 > 写于接手第二轮。判据是**跑出来的结果**，不是设想。
-> 当前数据：`X_PRESETS` 30 档 / 7 协议 / 4 个推荐档位。
+> 当前数据：`X_PRESETS` 31 档 / 7 协议 / 4 个推荐档位。
 
 ---
 
@@ -26,7 +26,7 @@
 
 ### 已经有（质量不差，不要重做）
 
-- `X_PRESETS` 30 档，覆盖 vless(12) / trojan(5) / vmess(4) / shadowsocks(3) / hysteria2(1) / socks(2) / http(2)
+- `X_PRESETS` 31 档，覆盖 vless(13) / trojan(5) / vmess(4) / shadowsocks(3) / hysteria2(1) / socks(2) / http(2)
 - **4 档推荐度**：`core` / `cdn` / `compat` / `special`，全协议一键生成只取 core+cdn
 - 每档带 `[档位] 一句话说明`，推荐档打 `★`
 - 护栏（**比 SB 更贴内核**，全部有源码/实测依据）：

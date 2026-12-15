@@ -27,27 +27,41 @@ bash <(curl -Ls .../install.sh) --status      # 只报告状态，什么都不�
 > `install.sh` 只是把两个入口接在一起，两个入口本身仍可单独跑：
 > 服务端 `xray-panel.sh`、客户端 `Client/l.sh`（见 [Client/README.md](Client/README.md)）。
 
+## 无交互预设安装
+
+安装根自带 `install-preset.sh` 与 `presets/`，一条命令按档装一整套：
+
+```bash
+bash /root/catmi/xray/install-preset.sh --list-profiles
+bash /root/catmi/xray/install-preset.sh --profile recommended --dry-run
+bash /root/catmi/xray/install-preset.sh --profile recommended
+```
+
+- `--profile` 支持 `minimal` / `recommended` / `full`，也接受 `presets/profiles.conf` 里的自定义档名；
+  组合名单用 `--list-profiles` 查看。
+- 与 `--preset`（单个内建预设）**互斥**；`--profile` 模式逐档建节点，缺域名/证书的档进 `skipped[]`。
+- `--cdn off|nginx|argo` 选择安装入口：`off` 只建节点，`nginx` 额外写托管 nginx 片段，`argo` 只把节点摆成回源形态（隧道由 PCC 负责）。
+- 全程不读 stdin，日志走 stderr；加 `--json` 时 stdout 只有一个 JSON 信封。
+- 终端面板对应入口：主菜单 `8) 按预设安装`（回车=recommended，`q` 取消）。
+
 ## 面板
 
-一个入口，5 组 12 项 —— 不再是一列 21 行的平铺清单。
+一个入口，8 项（`xray-panel.sh` 是 `kctl.sh` 的薄壳，`[0-8]`）。
 
 | 分组 | 序号 | 功能 |
 |---|---|---|
-| **节点** | 1 | 添加节点（单协议 / 全协议一键生成 / 预置档位 / 预置批量） |
-| | 2 | 节点管理（列出 / 详情 / 改名 / 删除 / nginx 孤儿片段） |
-| | 3 | 路由与出站（出站管理 / 分流规则 / 反向代理） |
-| **分享** | 4 | 分享管理（生成 / 列表 / 启停撤销 / 改次数 / 改有效期 / 服务状态） |
-| **站点与证书** | 5 | 证书管理（校验 / 列出 / 引用查询 / 回收 / 容器内 / 搜索范围 / 迁移） |
-| | 6 | Nginx 站点管理（列出 / 校验 / 摘除 / 预览插入 / CDN 回源） |
-| **内核与服务** | 7 | 安装 / 更新内核（含回退旧版本、卸载） |
-| | 8 | 服务与配置（查询状态 / 校验并重载 / 客户端产物） |
-| **维护** | 9 | DNS 管理（解析器 / 策略 / 静态解析 / fallback） |
-| | 10 | 日志（最近 100/300 / 自定义 / 报错解释 / 跟随 / 端口占用） |
-| | 11 | 自检与体检（通用能力自检 / 端口体检 / 片段 JSON 体检） |
-| | 12 | 更新面板脚本（检查新版 / 回退 / 查看版本） |
+| **节点** | 1 | 节点列表（列表 / 详情，`kctl server nodes` · `node export`） |
+| | 2 | 创建节点（交互 `conf/mknode.sh`，或 `kctl server node create`） |
+| | 3 | 删除节点（`kctl server node remove`，`conf/node.sh` 执行删除） |
+| **内核与服务** | 4 | 升级内核（`kctl server upgrade`：状态 / 预演 / 执行 / 回滚） |
+| | 5 | 服务与配置（`kctl service` · `server config validate`） |
+| **诊断** | 6 | 日志（`journalctl -u xrayls` · `log/error.log`） |
+| | 7 | 能力自检（`kctl capabilities`，本机哪些动作真的可用） |
+| **安装** | 8 | 按预设安装（`install-preset.sh --profile`，profile 一整套） |
 
-每一项背后仍是原来那些脚本（`conf/*.sh`、`tools/*.sh`），可以单独跑：
-`bash conf/nginx_site.sh`。面板只是把它们按用途归了组。
+面板不自己拼 JSON、不联网拉脚本：数据与动作都经 `kctl.sh --json`。建节点转
+`conf/mknode.sh`，日志读本机 journal / 文件，按预设安装转 `install-preset.sh`。
+这些底层脚本也可以单独跑，例如 `bash conf/mknode.sh`、`bash install-preset.sh --list-profiles`。
 
 > 早期 v2ray 独立套件（`VEVLRE.sh`、`VEVLRE6.sh`、`Conversion.sh`、
 > `ngcadall.sh`、`nginx.sh`、`caddy.sh`、`conf/cconf.sh`、`conf/nconf.sh`）
@@ -152,8 +166,9 @@ tag 引用。漏掉任何一处，表现都是"改名后分享链接指向一个
 场景——要走 Cloudflare 就得用 WS，局域网内用 SS+无加密就够了，为此去读某个
 脚本的源码找参数名不现实。这里反过来：先选组合，每个组合附一句"为什么选它"。
 
-预置表在 `conf/lib/preset.sh`，30 条覆盖 vless / trojan / vmess / shadowsocks
-/ hysteria2 / socks / http。REALITY 组合在选完当场校验——表是手维护的，加错
+预置表在 `conf/lib/preset.sh`，31 条覆盖 vless / trojan / vmess / shadowsocks
+/ hysteria2 / socks / http；其中 VLESS ⑬ 是 `WS + TLS + ML-KEM`（旧 Argo 兼容，
+WS 已弃用）。REALITY 组合在选完当场校验——表是手维护的，加错
 一行不该等到生成配置时才炸，更不该等到用户连不上。
 
 ## 预置批量生成
@@ -303,7 +318,8 @@ Docker 在本项目里的含义不是"把 Xray 部署进容器"，而是与容�
 bash <(curl -Ls https://github.com/mi1314cat/xray--core/raw/refs/heads/main/tools/check_libs.sh)
 ```
 
-76 项断言，覆盖全部通用模块与 Client 兼容性。也可以从面板 12（自检与体检）运行。
+76 项断言，覆盖全部通用模块与 Client 兼容性。面板 7) 能力自检只读 `kctl capabilities`；
+完整库函数自检请直接跑上面这条命令。
 
 ## 客户端
 

@@ -785,6 +785,30 @@ if up.get("entry"):
 '
 }
 
+# ---------------------------------------------------------------- 按预设安装
+# 只做"问一个档位 + 交给 install-preset.sh"，档位名不在这里硬编码：
+# 判据在 presets/profiles.conf，自定义档名由脚本自己校验。
+# stdin 显式接 /dev/null：install-preset.sh 本身不读 stdin，隔离后即使以后
+# 加交互也不会把面板菜单键吃掉。
+act_preset() {
+    local ips="$ROOT/install-preset.sh" p
+    [[ -f "$ips" ]] || {
+        warn "找不到 $ips（请重跑 install.sh 把分发文件落到安装根）"
+        return 0
+    }
+    printf '\n  %s按预设安装%s  %s（install-preset.sh --profile · 一整套）%s\n' \
+        "$C_B" "$C_RST" "$C_DIM" "$C_RST"
+    printf '  档位（回车=recommended；q=取消；可用档位见 --list-profiles）: '
+    read -r p || return 0
+    case "$p" in
+        q|Q) info "已取消"; return 0 ;;
+        "")  p=recommended ;;
+    esac
+    bash "$ips" --profile "$p" </dev/null
+    local rc=$?
+    (( rc == 0 )) || warn "install-preset 退出码 $rc"
+}
+
 # ---------------------------------------------------------------- 主菜单
 main_menu() {
     local c
@@ -804,9 +828,11 @@ main_menu() {
         printf '\n  %s诊断%s\n' "$C_CYN" "$C_RST"
         printf '   6) 日志            journalctl -u xrayls · log/error.log\n'
         printf '   7) 能力自检        kctl capabilities（本机哪些动作真的可用）\n'
+        printf '\n  %s安装%s\n' "$C_CYN" "$C_RST"
+        printf '   8) 按预设安装        install-preset.sh · profile 一整套（无交互）\n'
         printf '   0) 退出\n\n'
         printf '  %s--------------------------------------------%s\n' "$C_DIM" "$C_RST"
-        printf '  请选择 [0-7]: '
+        printf '  请选择 [0-8]: '
         # ★ EOF 必须当退出：</dev/null、管道喂完按键、cron 都会走到这里。
         #   旧版在这一行只看 read 的返回值、却仍回到循环顶部 → 无限刷屏。
         read -r c || exit 0
@@ -821,6 +847,7 @@ main_menu() {
             5) act_service ;;
             6) act_logs ;;
             7) act_caps;   pause ;;
+            8) act_preset; pause ;;
             0|"") clear_scr; exit 0 ;;
             *) warn "无效选项：$c"; continue ;;
         esac

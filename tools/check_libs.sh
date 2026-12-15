@@ -1119,12 +1119,28 @@ for proto_tr in "vless|ws" "vless|grpc" "vless|httpupgrade" "trojan|ws" "vmess|w
         && ok "$pr + $tr 仍在表里且标注了官方弃用" \
         || bad "$pr + $tr 没标注官方弃用 (用户看不出它正在被淘汰)"
 done
+# ⑬ 旧 Argo 兼容档：WS + TLS + ML-KEM。PCC 的 Argo 入口按 enh/decryption
+# 判 enc；少了第 6 列 mlkem，ws 档会被算成 enc=false（本轮 P0 的根因）。
+_argo_idx=$(preset_index_by_name vless "旧 Argo 兼容")
+assert_ne0 "$_argo_idx" "vless 预置表含「旧 Argo 兼容」档"
+if [[ -n "$_argo_idx" && "$_argo_idx" != "0" ]]; then
+    _argo_tr=$(bash -c "source '$LIB/preset.sh'; x_preset_field vless $_argo_idx 2" 2>/dev/null)
+    _argo_sec=$(bash -c "source '$LIB/preset.sh'; x_preset_field vless $_argo_idx 3" 2>/dev/null)
+    _argo_enh=$(bash -c "source '$LIB/preset.sh'; x_preset_field vless $_argo_idx 6" 2>/dev/null)
+    _argo_tier=$(bash -c "source '$LIB/preset.sh'; _p_tier_of vless $_argo_idx" 2>/dev/null)
+    assert_eq "$_argo_tr" "ws" "旧 Argo 兼容档传输是 ws"
+    assert_eq "$_argo_sec" "tls" "旧 Argo 兼容档安全层是 tls"
+    assert_eq "$_argo_enh" "mlkem" "旧 Argo 兼容档第 6 列是 mlkem（Argo enc=true）"
+    assert_eq "$_argo_tier" "compat" "旧 Argo 兼容档不默认推荐 (compat)"
+fi
 # 编号必须连续: 插档之后最容易出现的错就是两个 ③
+# ★ 编号覆盖到 ⑮：VLESS 现已有 ⑬（WS + TLS + ML-KEM），旧的 ①-⑨ 正则
+#   会把 ⑩ 之后的档全部漏数，于是"末位 ⑨ / 共 9 档"也能假绿。
 for proto in vless trojan vmess shadowsocks; do
-    nums=$(grep -oE "^\s*\"$proto\|[^|]*\|[^|]*\|[①②③④⑤⑥⑦⑧⑨]" "$LIB/preset.sh" | grep -oE '[①②③④⑤⑥⑦⑧⑨]$' | tr '\n' ' ')
+    nums=$(grep -oE "^\s*\"$proto\|[^|]*\|[^|]*\|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮]" "$LIB/preset.sh" | grep -oE '[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮]$' | tr '\n' ' ')
     want=""
     i=0
-    for c in ① ② ③ ④ ⑤ ⑥ ⑦ ⑧ ⑨; do
+    for c in ① ② ③ ④ ⑤ ⑥ ⑦ ⑧ ⑨ ⑩ ⑪ ⑫ ⑬ ⑭ ⑮; do
         want="$want$c "
     done
     n=$(echo "$nums" | wc -w)
@@ -1133,7 +1149,7 @@ for proto in vless trojan vmess shadowsocks; do
     # 末尾编号应与条数一致
     last=$(echo "$nums" | awk '{print $NF}')
     idx=0; j=0
-    for c in ① ② ③ ④ ⑤ ⑥ ⑦ ⑧ ⑨; do
+    for c in ① ② ③ ④ ⑤ ⑥ ⑦ ⑧ ⑨ ⑩ ⑪ ⑫ ⑬ ⑭ ⑮; do
         j=$((j+1)); [[ "$c" == "$last" ]] && idx=$j
     done
     assert_eq "$idx" "$n" "$proto 编号连续无重复 (共 $n 档, 末位 $last)"
@@ -6907,7 +6923,7 @@ CE_SN=$(printf '%s' "$CDOUT" | sed -n 's/^sn=//p')
                          || bad "插入把 server_name 也弄没了 —— 会把整个站点搞坏"
 rm -rf "$NGT"
 
-group "面板自身更新 (进门自动比对 + 备份 + 回退)"
+group "面板自身更新 (install.sh 入口；面板已改为 kctl 薄壳)"
 
 # ★ 这一组对应一次**线上真实故障** (2026-10-15):
 #   用户从 GitHub 一键进来, 点菜单报
@@ -6958,18 +6974,19 @@ if grep -F 'XRAY_UPDATE_BUDGET' "$_INST" >/dev/null \
 else
     bad "进门检查没有时限/开关 → 只能干等或者没法跳过"
 fi
-# ⑥ 回退入口必须能在面板里点到 (SB 也没有这一条)
-if grep -F 'panel_rollback' "$_INST" >/dev/null \
-   && grep -F 'panel-rollback' "$_PAN" >/dev/null; then
-    ok "回退在面板里有入口 (不用 SSH 手抄命令)"
+# ⑥ 面板已重写为 kctl 薄壳，自更新/回退入口收敛到 install.sh 子命令
+if grep -F 'run_panel_rollback' "$_INST" >/dev/null \
+   && grep -F 'panel-rollback' "$_INST" >/dev/null; then
+    ok "回退入口由 install.sh 提供 (面板薄壳不再自带更新菜单)"
 else
-    bad "回退只能命令行做 → 用户点不到"
+    bad "install.sh 没有 panel-rollback 入口"
 fi
-# ⑦ 回退/查看版本要**离线可用**: 本地那份 install.sh 优先
-if sed -n '/^_panel_self_run()/,/^}/p' "$_PAN" | grep -F '.panel/install.sh' >/dev/null; then
-    ok "回退走本地那份 install.sh (断网也能回退)"
+# ⑦ 回退要**离线可用**: 从本机 .panel/prev 备份恢复, 不依赖 GitHub
+if sed -n '/^run_panel_rollback()/,/^}/p' "$_INST" | grep -F 'PANEL_PREV' >/dev/null \
+   && ! sed -n '/^run_panel_rollback()/,/^}/p' "$_INST" | grep -F 'curl' >/dev/null; then
+    ok "回退走本机备份 (断网也能回退；面板薄壳不再自带这条路径)"
 else
-    bad "回退也要现从 GitHub 取 → 最需要它的时候用不了"
+    bad "回退要现从 GitHub 取 → 最需要它的时候用不了"
 fi
 # ⑧ 版本号只能有一个来源: 托管副本旁边那份 VERSION。
 #    实测缺陷: 原来会"到处找 VERSION", 于是从仓库检出更新远端旧面板时
@@ -6981,10 +6998,9 @@ if [[ "$(sed -n '/^panel_ver()/,/^}/p' "$_INST" | grep -c 'panel_ver_dir "\$PANE
 else
     bad "版本号会跨目录借 → 屏幕上的版本与实际跑的这份可能不是一回事"
 fi
-# ⑨ 取不到 VERSION 时不能显示成光秃秃一个 "v"
-if grep -F 'panel_self_label' "$_PAN" >/dev/null \
-   && grep -F '身份' "$_PAN" >/dev/null; then
-    ok "没有版本号时报文件身份, 不显示成裸 'v'"
+# ⑨ 取不到 VERSION 时 install.sh 报文件身份, 不显示成裸 "v"
+if sed -n '/^panel_ver()/,/^}/p' "$_INST" | grep -F '身份' >/dev/null; then
+    ok "没有版本号时报文件身份, 不显示成裸 'v' (install.sh panel_ver)"
 else
     bad "没有版本号时显示裸 'v' → 像渲染坏了"
 fi
@@ -6999,17 +7015,29 @@ for _sub in update-panel panel-rollback panel-status; do
     if grep -qE "^ *${_sub}\|" "$_INST"; then ok "install.sh 认子命令 $_sub"
     else bad "install.sh 不认 $_sub → 面板里点了没反应"; fi
 done
-# ⑫ 主菜单要能看见版本, 而且要有一项能点进去
-if grep -F 'ui_kv "面板版本"' "$_PAN" >/dev/null; then
-    ok "主菜单显示面板版本"
+# ⑫ 现行面板：kctl 薄壳 8 项，提示范围与最大编号一致
+_MISSING_MENU=""
+for _need in '1) 节点列表' '2) 创建节点' '3) 删除节点' '4) 升级内核' \
+             '5) 服务与配置' '6) 日志' '7) 能力自检' '8) 按预设安装'; do
+    grep -F "$_need" "$_PAN" >/dev/null || _MISSING_MENU="$_MISSING_MENU [$_need]"
+done
+if [[ -z "$_MISSING_MENU" ]]; then
+    ok "主菜单 8 项齐全 (1-8)"
 else
-    bad "主菜单看不到面板版本 → 用户分不清自己跑的是哪一份"
+    bad "主菜单缺项:$_MISSING_MENU"
 fi
-if grep -F '12) panel_self_menu' "$_PAN" >/dev/null \
-   && grep -F '请选择 [0-12]' "$_PAN" >/dev/null; then
-    ok "主菜单 12) 进更新面板脚本 (提示范围已同步)"
+if grep -F '请选择 [0-8]' "$_PAN" >/dev/null \
+   && grep -F '8) act_preset' "$_PAN" >/dev/null; then
+    ok "主菜单 8) 按预设安装 (提示范围 [0-8] 已同步)"
 else
-    bad "菜单项 12 与提示范围 [0-1x] 不一致 → 用户以为没有这一项"
+    bad "菜单项 8 与提示范围 [0-8] 不一致 → 用户以为没有这一项"
+fi
+if sed -n '/^act_preset()/,/^}/p' "$_PAN" | grep -F 'install-preset.sh' >/dev/null \
+   && sed -n '/^act_preset()/,/^}/p' "$_PAN" | grep -F -- '--profile "$p"' >/dev/null \
+   && sed -n '/^act_preset()/,/^}/p' "$_PAN" | grep -F '</dev/null' >/dev/null; then
+    ok "第 8 项经 install-preset.sh --profile ... </dev/null 调用 (stdin 已隔离)"
+else
+    bad "第 8 项没有调用 install-preset.sh --profile 或没有隔离 stdin"
 fi
 
 group "沙箱隔离 (脚本不能无视 XRAY_BASE 写生产)"

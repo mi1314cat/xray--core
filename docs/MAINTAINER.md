@@ -136,8 +136,13 @@ XRAY_ROOT=$PWD            bash kctl.sh <新命令> --json
 
 **改哪**
 
-- `xray-panel.sh` 主菜单（约 238 起，5 组 12 项）。**编号连续**——历史上主菜单
-  报 22、子菜单报 25，同机两个数对不上；删项时后面的整体前移。
+- `xray-panel.sh` 主菜单（`main_menu()`，当前 **8 项**、提示符 `[0-8]`）。它是
+  `kctl.sh` 的**薄壳**：节点/升级/服务/日志/能力都经 `kctl.sh --json`，建节点转
+  `conf/mknode.sh`，第 8 项「按预设安装」转 `install-preset.sh --profile`。
+  **编号连续**——历史上主菜单报 22、子菜单报 25，同机两个数对不上；删项时后面的
+  整体前移。新增项必须同步提示符范围与 `case` 分支。
+- 子菜单在同一个文件里：创建节点 `[0-3]`、服务与配置 `[0-5]`、升级 `[0-4]`、
+  日志 `[0-3]`。
 - `conf/lib/ui.sh`（`ui_pick`/`ui_menu`/`ui_table_print`）、`conf/lib/print.sh`。
 - 对应子脚本 `conf/*.sh` 的 `menu` 分支；同步 README 的面板表格。
 
@@ -178,7 +183,7 @@ bash tools/prepush_check.sh /tmp/clean-clone .    # 候选=干净 clone，被测
   源码里该进包的文件一个没漏（prepush 4b）。
 - 推 `main` 后：`curl -fsSL <raw>/VERSION` 与仓库一致；
   `bash install.sh update-panel` 后 `bash /root/catmi/xray/kctl.sh version --json`
-  报新版本；面板 12 → 3 显示新版本号。
+  报新版本；`bash install.sh panel-status` 显示当前版本与备份。
 - 版本号只认**自己旁边**的 `VERSION`：`install.sh` 的 `panel_ver` 只看托管副本
   同目录那份；跨目录"借"会报错版本。
 
