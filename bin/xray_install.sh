@@ -175,12 +175,15 @@ SCRIPTS_BACKUP_DIR=""
 SCRIPTS_MANIFEST=(
     "xray-panel.sh"
     "kctl.sh"
+    "install-preset.sh"
+    "tools/check_preset_install.sh"
     "conf/node.sh"
     "conf/mknode.sh"
     "conf/batch.sh"
 )
 # 目录型条目：整棵复制 —— conf/lib 少一个 nodes.py / print.sh，node.sh 就起不来
-SCRIPTS_DIR_MANIFEST=("conf/lib")
+# presets/ = 无交互预设安装的默认值/档位组合真源（install-preset.sh 按它读）。
+SCRIPTS_DIR_MANIFEST=("conf/lib" "presets")
 
 _scripts_src_root() {  # 打印仓库根（同时有 xray-panel.sh 与 kctl.sh）
     local self c
@@ -257,6 +260,7 @@ scripts_deploy() {  # [--dry-run]
         local s="$src/$rel" d="$INSTALL_DIR/$rel" mode=0755
         case "$rel" in
             *.py) mode=0644 ;;
+            *.conf|*.md) mode=0644 ;;
         esac
         existed=0
         [[ -f "$d" ]] && existed=1
@@ -311,9 +315,14 @@ scripts_deploy() {  # [--dry-run]
         print_info "面板与命令层已就位：xray-panel.sh + kctl.sh + conf/node.sh"
         print_info "  进面板：bash $INSTALL_DIR/xray-panel.sh"
     fi
-    for need in xray-panel.sh kctl.sh conf/node.sh; do
+    for need in xray-panel.sh kctl.sh conf/node.sh install-preset.sh; do
         [[ -f "$INSTALL_DIR/$need" ]] || continue
         bash -n "$INSTALL_DIR/$need" 2>/dev/null || print_warn "语法检查不过（bash -n）：$need"
+    done
+    # 无交互预设安装：入口 + 默认值/档位组合缺了，PCC 的按预设安装就落不了地。
+    # 源里没有（旧镜像/老检出）只 warn，不挡内核安装。
+    for need in install-preset.sh presets/defaults.conf presets/profiles.conf; do
+        [[ -f "$INSTALL_DIR/$need" ]] || print_warn "缺少 $need —— 无交互预设安装不可用"
     done
     [[ -d "$SCRIPTS_BACKUP_DIR" ]] && print_info "被覆盖文件的备份：$SCRIPTS_BACKUP_DIR"
     return 0
