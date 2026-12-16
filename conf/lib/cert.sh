@@ -16,6 +16,25 @@
 : "${MAIN_CONFIG:=$XRAY_BASE/config.json}"
 : "${SHARE_DIR:=$XRAY_BASE/out/share}"
 
+# 统一证书规则（vendored，与 PCC/mihomo/sing-box 同一份）：完整 SAN、单层通配符。
+_X_CERT_PREFLIGHT="${BASH_SOURCE[0]%/*}/cert_preflight.py"
+_x_cert_covers() { # <crt> <domain>
+    [[ -f "$_X_CERT_PREFLIGHT" ]] || return 1
+    python3 - "$_X_CERT_PREFLIGHT" "$1" "$2" <<'PY'
+import importlib.util, sys
+path, cert, want = sys.argv[1:4]
+spec = importlib.util.spec_from_file_location("x_cert_preflight", path)
+m = importlib.util.module_from_spec(spec)
+try:
+    spec.loader.exec_module(m)
+    fields = m._parse_fields(cert)
+    ok, _why = m.covered_by(fields, want) if fields else (False, "unparseable")
+except Exception:
+    raise SystemExit(1)
+raise SystemExit(0 if ok else 1)
+PY
+}
+
 # x_cert_check <crt> <key> [期望域名]
 #
 # 返回 0 可用; 非 0 时错误信息已打到 stderr。
@@ -64,28 +83,26 @@ x_cert_check() {
             "$crt" "$(openssl x509 -in "$crt" -noout -enddate 2>/dev/null | cut -d= -f2)" >&2
     fi
 
-    # crt 和 key 是不是一对
+    # crt 和 key 是不是一对（SPKI SHA256；md5 已不匹配"统一证书规则"）
     local a b
-    a=$(openssl x509 -in "$crt" -noout -pubkey 2>/dev/null | openssl md5 2>/dev/null)
-    b=$(openssl pkey -in "$key" -pubout 2>/dev/null | openssl md5 2>/dev/null)
-    if [[ -n "$a" && -n "$b" && "$a" != "$b" ]]; then
+    a=$(openssl x509 -in "$crt" -noout -pubkey 2>/dev/null \
+        | openssl pkey -pubin -outform DER 2>/dev/null | openssl dgst -sha256 2>/dev/null)
+    b=$(openssl pkey -in "$key" -pubout -outform DER 2>/dev/null \
+        | openssl dgst -sha256 2>/dev/null)
+    if [[ -z "$a" || -z "$b" || "$a" != "$b" ]]; then
         printf '证书与私钥不配对 (crt=%s key=%s)\n' "$crt" "$key" >&2
         return 1
     fi
 
     # 期望域名对不上是最难查的一类: 配置全对、服务在跑、客户端就是握手失败
     if [[ -n "$want" ]]; then
-        local got san
-        got=$(x_cert_domain "$crt")
-        san=$(openssl x509 -in "$crt" -noout -ext subjectAltName 2>/dev/null)
-        if [[ -n "$got" && "$got" != "$want" ]]; then
-            if grep -qE "DNS:${want}\b" <<< "$san" || grep -qE "DNS:\*\." <<< "$san"; then
-                :   # 通配符或 SAN 里确实有期望域名, 以 openssl 判定为准
-            else
-                printf '证书域名与使用域名不一致: 证书=%s 使用=%s\n' "$got" "$want" >&2
-                printf '  证书 SAN: %s\n' "$(grep -oE 'DNS:[^,]+' <<< "$san" | tr '\n' ' ' | sed 's/^/DNS:/' | cut -c1-120)" >&2
-                return 1
-            fi
+        # 完整 SAN + 单层通配符（*.a.com 只匹配一层），不再"看到任何通配符就放行"
+        if ! _x_cert_covers "$crt" "$want"; then
+            local san
+            san=$(openssl x509 -in "$crt" -noout -ext subjectAltName 2>/dev/null)
+            printf '证书域名与使用域名不一致: 使用=%s\n' "$want" >&2
+            printf '  证书 SAN: %s\n' "$(printf '%s' "$san" | grep -oE 'DNS:[^,]+' | tr '\n' ' ' | cut -c1-160)" >&2
+            return 1
         fi
     fi
     return 0
@@ -389,23 +406,11 @@ x_cert_list() {
 x_cert_find_for_domain() { # <域名>
     local want; want=$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')
     [[ -n "$want" ]] || return 1
-    local f dom key
+    local f key
     while read -r f; do
         [[ -f "$f" ]] || continue
-        dom=$(x_cert_domain "$f" 2>/dev/null | tr '[:upper:]' '[:lower:]')
-        [[ -n "$dom" ]] || continue
-        # 完全相等, 或者证书是通配 `*.example.com` 而域名是它的子域。
-        # 只在这两种情况下算命中 —— 不做"包含"匹配, 那会让
-        # `a.example.com` 误配到 `b.example.com` 的证书上。
-        case "$dom" in
-            "$want") ;;
-            "*.$want") ;;
-            *)
-                case "$want" in
-                    *."${dom#\*.}") ;;
-                    *) continue ;;
-                esac ;;
-        esac
+        # 完整 SAN（多 SAN 会遍历全部）+ 单层通配符；统一由 cert_preflight 判定
+        _x_cert_covers "$f" "$want" || continue
         key=$(x_cert_key_for "$f") || continue
         printf '%s\t%s\n' "$f" "$key"
         return 0

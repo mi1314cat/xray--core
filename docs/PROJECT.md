@@ -52,14 +52,16 @@ X-Panel 是一套 **Xray 核心的服务端管理面板 + 客户端工具链**�
 
 要点：
 
-- **`conf/` 里的脚本可能不在安装根上。** `install.sh` 只取 `xray-panel.sh` /
-  `Client/l.sh` / 卸载脚本；`bin/xray_install.sh` 只建 `conf/00-base.json`；
-  其余 `conf/*.sh` 与 `conf/lib/*` 由面板运行时取到 `/tmp` 缓存并从缓存执行，
-  节点片段则写回 `$XRAY_BASE/conf`。所以安装根可能"有节点片段、没有 `conf/lib`"。
-  `kctl.sh` 是按**绝对路径**直接读 `$ROOT/conf/` 的：缺 `conf/lib/preset.sh`
-  时 `capabilities` 的 `protocols` 为空，缺 `conf/lib/` 时 deploy 直接导入失败
-  （`ModuleNotFoundError: node_build`）——见 PCC-INTEGRATION.md §9、
-  MAINTAINER.md §8.3。
+- **服务端脚本层由安装器落到安装根。** `install.sh server` / `--mode install`
+  会经 `bin/xray_install.sh` 落齐内核、unit、`conf/00-base.json`、`conf/lib`、
+  `conf/{node,mknode,batch}.sh`、`presets/`、`install-preset.sh`、
+  `bin/xray_install.sh`、`uninstall_xray.sh` 与 `xray-panel.sh`/`kctl.sh`；
+  已有安装只幂等补齐/更新脚本层（覆盖前备份），不碰节点片段。单独运行
+  `bin/xray_install.sh` 时若旁边没有完整仓库树，脚本层会明确 warn 跳过
+  （可用 `XRAY_SCRIPTS_SRC=<仓库根>` 指定）。
+  `kctl.sh` 按绝对路径读 `$ROOT/conf/`：缺 `conf/lib/preset.sh` 时
+  `capabilities` 的 `protocols` 为空，缺 `conf/lib/` 时 deploy 直接导入失败
+  （`ModuleNotFoundError: node_build`）。
 - `scripts/` 是空目录，**不要**往里放需要分发的东西。
 - `kctl.sh` 不是面板的缓存物：它必须留在安装根（`$SRV_ROOT/kctl.sh`、
   `$CLI_PREFIX/kctl.sh`），由别的进程按路径找。
@@ -73,10 +75,17 @@ X-Panel 是一套 **Xray 核心的服务端管理面板 + 客户端工具链**�
 bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/xray--core/main/install.sh)
 
 # 直接进某个角色
-bash install.sh server          # 服务端
+bash install.sh server          # 服务端（首次会装内核/依赖/面板；已装只进面板）
 bash install.sh client          # 客户端（已装过则直接进 xbd 菜单）
 bash install.sh client update   # 强制走远端更新客户端
 bash install.sh uninstall       # 卸载（服务端/客户端二选一）
+
+# 非交互 / 自动化（--yes 与 --non-interactive 等价）
+bash install.sh --mode install --role server --yes
+bash install.sh --mode update --role server --yes
+bash install.sh --mode uninstall --role server --yes   # 两端都装时必须指定 --role
+bash install.sh server --yes                             # 位置参数兼容写法
+bash install.sh --mode uninstall --role server --dry-run # 只预演，不删除
 
 # 面板自身
 bash install.sh --status        # 只报告状态（不写任何文件）
@@ -105,8 +114,12 @@ XBD_PREFIX=/opt/xray-browser-dialer  # 客户端前缀（默认）
 ├── log/  out/  backup/core/
 ├── share-state/            # 服务器标识/旗帜缓存等
 ├── install_info.env
+├── xray-panel.sh           # 安装根面板副本（.panel/ 是托管副本）
 ├── kctl.sh                 # PCC 的 CLI 通道入口
 ├── install-preset.sh       # 无交互按档安装（--preset / --profile / --cdn）
+├── bin/xray_install.sh     # 内核/脚本安装器（server upgrade 的唯一入口）
+├── uninstall_xray.sh       # 本机卸载脚本（不再必须联网取）
+├── VERSION                 # 版本文件
 ├── presets/                # defaults.conf / profiles.conf（整档组合名单）
 └── tools/check_preset_install.sh   # install-preset 契约门禁
 ```

@@ -154,6 +154,7 @@ PY
 }
 
 _finish() { # <ok> <code> <msg> <exit>
+  _cdn_patch "${CDN_DEGRADED:-0}" "${CDN_SKIP_REASON:-}" 2>/dev/null || true
   if [[ "$JSON" == "1" ]]; then _emit_env "$1" "$2" "$3"; else _human_emit "$1" "$2" "$3"; fi
   exit "$4"
 }
@@ -188,6 +189,78 @@ _add_skip() { # <preset> <reason> [code]
 import json, sys
 print(json.dumps({"preset": sys.argv[1], "reason": sys.argv[2],
                   "code": sys.argv[3]}, ensure_ascii=False))
+PY
+}
+
+# 统一证书预检（vendored cert_preflight.py；与 PCC / 其它内核同一份规则）。
+# 返回 0=通过；stdout 是完整 JSON（可含 warnings）。失败时调用方决定 fail/skip。
+_cert_preflight() { # <profile>
+  python3 "$HERE/conf/lib/cert_preflight.py" \
+    --cert "$CERT_PATH" --key "$KEY_PATH" --domain "$DOMAIN" \
+    --profile "$1" 2>>"$WORK/cert.err"
+}
+
+_cert_field() { # <json> <field>
+  python3 -c 'import json,sys
+try: d=json.loads(sys.argv[1])
+except Exception: d={}
+print(d.get(sys.argv[2]) or "")' "$1" "$2"
+}
+
+# 冒烟：显式给证时预检失败必须 fail-closed（绝不静默回退自签）。
+_cert_require_or_fail() { # <profile>
+  if [[ -z "$CERT_PATH" ]]; then
+    if [[ "$1" == "nginx" ]]; then
+      _fail 6 NEED_MANUAL "--cdn nginx 需要 --cert-path/--key-path（HTTPS 443 站点；不再生成明文 listen 80）"
+    fi
+    return 0
+  fi
+  local out code reason
+  out="$(_cert_preflight "$1")" || {
+    code="$(_cert_field "$out" code)"
+    reason="$(_cert_field "$out" reason)"
+    _fail 6 NEED_MANUAL "证书预检失败 [${code:-CERT_INVALID}]: ${reason:-未知原因}"
+  }
+  python3 - "$out" >>"$WORK/warnings.jsonl" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    raise SystemExit(0)
+for w in (d.get("warnings") or []):
+    print(json.dumps({"field": "cert", "message": str(w), "reason": ""},
+                     ensure_ascii=False))
+PY
+}
+
+# 给 cdn.json 补统一字段：requested / fallback / degraded / skipped。
+# applied=true 只能来自真实成功（deploy.py ok 且 nginx -t + reload 成功）。
+_cdn_patch() { # <degraded:0|1> <skip_reason>
+  [[ -f "$WORK/cdn.json" ]] || return 0
+  python3 - "$WORK/cdn.json" "${CDN_REQUESTED:-$CDN_MODE}" "$CDN_FALLBACK" \
+      "${1:-0}" "${2:-}" "${AUTO_CDN_REASON:-}" <<'PY'
+import json, sys
+path, requested, fallback, degraded, skip_reason, auto_reason = sys.argv[1:7]
+try:
+    d = json.load(open(path, encoding="utf-8"))
+except Exception:
+    d = {}
+degraded = degraded == "1"
+d["requested"] = requested
+d["fallback"] = fallback
+d["degraded"] = bool(degraded or d.get("degraded") is True)
+if skip_reason:
+    d["skipped"] = list(d.get("skipped") or []) + [skip_reason]
+    if not d.get("reason"):
+        d["reason"] = skip_reason
+if requested == "auto":
+    if d.get("mode") == "nginx" and d.get("applied") is True:
+        d["auto_selected"] = "nginx"
+    else:
+        d["auto_selected"] = "none"
+        if not d.get("reason") and auto_reason:
+            d["reason"] = auto_reason
+json.dump(d, open(path, "w", encoding="utf-8"), ensure_ascii=False)
 PY
 }
 
@@ -519,6 +592,9 @@ DOMAIN=""
 TAG_PREFIX="pcc"
 COUNT="1"
 CDN_MODE="off"
+CDN_FALLBACK="fail"
+CERT_PATH=""
+KEY_PATH=""
 ON_EXIST="reuse"
 PROFILE=""
 INCLUDE_INTERNAL="0"
@@ -548,7 +624,7 @@ _apply_conf() { # <file> [explicit 0/1]；只认大写 KV + 注释，绝不 sour
         printf -v PRESET '%s' "$v"
         # -f 层显式写了非空 PRESET：--profile 就不许再给（契约 §10 互斥）
         [[ "$explicit" == "1" && -n "$v" ]] && _EXPLICIT_PRESET=1 ;;
-      PROTO|TIER|PORT|DOMAIN|TAG_PREFIX|COUNT|CDN_MODE|ON_EXIST)
+      PROTO|TIER|PORT|DOMAIN|TAG_PREFIX|COUNT|CDN_MODE|ON_EXIST|CDN_FALLBACK|CERT_PATH|KEY_PATH)
         printf -v "$k" '%s' "$v" ;;
       PROFILE)
         printf -v PROFILE '%s' "$v" ;;
@@ -567,7 +643,9 @@ _usage() {
   cat <<'USAGE'
 用法: install-preset.sh [-f FILE] [--preset NAME | --profile NAME] [--proto P] [--port N]
                         [--domain D] [--tag-prefix S] [--tier loopback|public]
-                        [--count N] [--cdn off|nginx|argo]
+                        [--count N] [--cdn none|auto|nginx|argo]
+                        [--cdn-fallback fail|skip]
+                        [--cert-path FILE --key-path FILE]
                         [--on-exist reuse|recreate] [--cdn-remove SLUG]
                         [--dry-run] [--json] [--force] [--list-presets]
                         [--list-profiles] [--include-internal] [-h|--help]
@@ -587,9 +665,17 @@ _usage() {
   --tier loopback|public
                      loopback = 127.0.0.1（默认，安全）；public = 0.0.0.0
   --count N          一次建几个（默认 1；tag 会自动加 -1/-2…；profile 模式每档各 N 个）
-  --cdn off|nginx|argo
-                     off=只建节点；nginx=额外插入 pcc-<slug>.conf 并 reload；
-                     argo=只把节点摆成回源形态，隧道由 PCC 负责
+  --cdn none|auto|nginx|argo
+                     none(旧 off)=只建节点；auto=只读探测，有可用 nginx+证书才
+                     选 nginx，否则按 none（绝不装 nginx/Argo，不登录不建隧道）；
+                     nginx=写独立 pcc-<slug>.conf（HTTPS 443，需 --cert-path/--key-path）
+                     并 reload；argo=只把节点摆成回源形态，隧道由 PCC 挂（内核不自动
+                     登录/创建/启动 Argo，需要 PCC 已有授权隧道 + attach）
+  --cdn-fallback fail|skip
+                     显式 --cdn nginx 失败时默认 fail（非 0）；skip=只跳过 CDN 入口，
+                     保留已建节点并在回执标 applied=false/degraded=true
+  --cert-path FILE   TLS 证书路径（显式指定；无效/过期/不配对/域名不符即失败，不回退自签）
+  --key-path FILE    TLS 私钥路径（与 --cert-path 成对；省略时按证书同目录约定名推导）
   --on-exist reuse|recreate
                      同 tag 已存在时复用凭据（默认）或备份后删了重建
   --cdn-remove SLUG  只删除带 `# pcc-managed: <slug>` 标记的 nginx 片段
@@ -619,6 +705,11 @@ CONF_FILES=()
 declare -A CLI=()
 CDN_REMOVE=""
 while [[ $# -gt 0 ]]; do
+  # 统一支持 --name=value 与 --name value 两种写法（--cdn=argo 不再 unknown arg）
+  if [[ "$1" == --*=* ]]; then
+    _eq_k="${1%%=*}"; _eq_v="${1#*=}"
+    set -- "$_eq_k" "$_eq_v" "${@:2}"
+  fi
   case "$1" in
     -f) [[ $# -ge 2 ]] || _fail 2 INVALID_ARGUMENT "-f 需要一个文件"
         CONF_FILES+=("$2"); shift 2 ;;
@@ -642,6 +733,12 @@ while [[ $# -gt 0 ]]; do
         CLI[COUNT]="$2"; shift 2 ;;
     --cdn) [[ $# -ge 2 ]] || _fail 2 INVALID_ARGUMENT "--cdn 需要一个值"
         CLI[CDN_MODE]="$2"; shift 2 ;;
+    --cdn-fallback) [[ $# -ge 2 ]] || _fail 2 INVALID_ARGUMENT "--cdn-fallback 需要一个值"
+        CLI[CDN_FALLBACK]="$2"; shift 2 ;;
+    --cert-path) [[ $# -ge 2 ]] || _fail 2 INVALID_ARGUMENT "--cert-path 需要一个值"
+        CLI[CERT_PATH]="$2"; shift 2 ;;
+    --key-path) [[ $# -ge 2 ]] || _fail 2 INVALID_ARGUMENT "--key-path 需要一个值"
+        CLI[KEY_PATH]="$2"; shift 2 ;;
     --on-exist) [[ $# -ge 2 ]] || _fail 2 INVALID_ARGUMENT "--on-exist 需要一个值"
         CLI[ON_EXIST]="$2"; shift 2 ;;
     --cdn-remove) [[ $# -ge 2 ]] || _fail 2 INVALID_ARGUMENT "--cdn-remove 需要一个值"
@@ -698,12 +795,25 @@ fi
 # ---------------------------------------------------------------- 校验
 TIER="$(printf '%s' "$TIER" | tr 'A-Z' 'a-z')"
 CDN_MODE="$(printf '%s' "$CDN_MODE" | tr 'A-Z' 'a-z')"
+CDN_FALLBACK="$(printf '%s' "${CDN_FALLBACK:-fail}" | tr 'A-Z' 'a-z')"
+CDN_REQUESTED="$CDN_MODE"
+case "$CDN_MODE" in
+  off|none) CDN_MODE="off" ;;
+esac
 ON_EXIST="$(printf '%s' "$ON_EXIST" | tr 'A-Z' 'a-z')"
 
 case "$TIER" in loopback|public) ;; *)
   _fail 2 INVALID_ARGUMENT "--tier 只能是 loopback 或 public: $TIER" ;; esac
-case "$CDN_MODE" in off|nginx|argo) ;; *)
-  _fail 2 INVALID_ARGUMENT "--cdn 只能是 off / nginx / argo: $CDN_MODE" ;; esac
+case "$CDN_MODE" in off|auto|nginx|argo) ;; *)
+  _fail 2 INVALID_ARGUMENT "--cdn 只能是 none / auto / nginx / argo（off 为 none 的兼容别名）: $CDN_REQUESTED" ;; esac
+case "$CDN_FALLBACK" in fail|skip) ;; *)
+  _fail 2 INVALID_ARGUMENT "--cdn-fallback 只能是 fail / skip: $CDN_FALLBACK" ;; esac
+if [[ -n "$CERT_PATH" || -n "$KEY_PATH" ]]; then
+  [[ -n "$CERT_PATH" && -n "$KEY_PATH" ]] || \
+    _fail 2 INVALID_ARGUMENT "--cert-path 与 --key-path 必须成对给出"
+  [[ -f "$CERT_PATH" ]] || _fail 6 NEED_MANUAL "证书不存在: $CERT_PATH"
+  [[ -f "$KEY_PATH" ]] || _fail 6 NEED_MANUAL "私钥不存在: $KEY_PATH"
+fi
 case "$ON_EXIST" in reuse|recreate) ;; *)
   _fail 2 INVALID_ARGUMENT "--on-exist 只能是 reuse 或 recreate: $ON_EXIST" ;; esac
 [[ "$COUNT" =~ ^[0-9]+$ ]] && (( 10#$COUNT >= 1 )) || \
@@ -770,6 +880,11 @@ if [[ "$CDN_MODE" == "nginx" || "$CDN_MODE" == "argo" ]]; then
 fi
 if [[ "$CDN_MODE" == "nginx" ]]; then
   [[ -n "$DOMAIN" ]] || _fail 6 NEED_MANUAL "--cdn nginx 需要 --domain（nginx 的 server_name）"
+elif [[ "$CDN_MODE" == "argo" ]]; then
+  # Argo 默认 HTTP 回源，不需要本地源站证书；若显式给了证书仍按对/有效期/域名校验。
+  _cert_require_or_fail argo
+else
+  _cert_require_or_fail direct
 fi
 # 单档模式：TLS 档没域名直接退 6（老行为）。
 # profile 模式：不整单失败 —— 那一档在真实执行时进 skipped[]（契约 §10.1）。
@@ -959,6 +1074,54 @@ _plan_slug() {
     | sed 's/[^a-z0-9.-]/-/g;s/^[-.]*//;s/[-.]*$//'
 }
 
+# ---------------------------------------------------------------- --cdn auto
+# 只读探测：有 nginx + 目标域名可写 + 受信证书，才解析为 nginx；否则解析为 none。
+# 绝不安装 nginx，绝不登录/创建/启动 Argo（Argo 必须显式 --cdn argo + PCC attach）。
+AUTO_CDN_REASON=""
+if [[ "$CDN_MODE" == "auto" ]]; then
+  _auto_ci="$(_planned_cdn_idx)"
+  _auto_port="${N_PORT[$_auto_ci]:-0}"
+  if [[ -z "$DOMAIN" ]]; then
+    AUTO_CDN_REASON="缺 --domain"
+  elif [[ -z "$CERT_PATH" || -z "$KEY_PATH" ]]; then
+    AUTO_CDN_REASON="缺 --cert-path/--key-path（CDN/Nginx 需要 HTTPS 证书）"
+  elif [[ ! -f "$HERE/conf/lib/deploy.py" ]]; then
+    AUTO_CDN_REASON="缺少 conf/lib/deploy.py"
+  elif [[ ! "$_auto_port" =~ ^[0-9]+$ ]]; then
+    AUTO_CDN_REASON="没有可用的计划节点"
+  else
+    _auto_out="$(_cert_preflight nginx)"
+    if [[ $? -ne 0 ]]; then
+      AUTO_CDN_REASON="证书预检失败 [$( _cert_field "$_auto_out" code )] $( _cert_field "$_auto_out" reason )"
+    else
+      _auto_slug="$(_plan_slug)"
+      [[ -n "$_auto_slug" ]] || _auto_slug="site"
+      _auto_spec="$(python3 -c 'import json,sys
+print(json.dumps({"domain":sys.argv[1],"port":int(sys.argv[2]),"transport":"xhttp","path":"/","slug":sys.argv[3],"dry_run":True,"cert":sys.argv[4],"key":sys.argv[5]},ensure_ascii=False))' "$DOMAIN" "$_auto_port" "$_auto_slug" "$CERT_PATH" "$KEY_PATH")"
+      _auto_r=""
+      _auto_rc=0
+      _auto_r="$(python3 "$HERE/conf/lib/deploy.py" --apply-plan-json "$_auto_spec" 2>>"$WORK/cert.err")" || _auto_rc=$?
+      _auto_ok="$(python3 -c 'import json,sys
+try: print(json.loads(sys.argv[1]).get("ok"))
+except Exception: print(False)' "${_auto_r:-{}}")"
+      if [[ "$_auto_ok" == "True" ]]; then
+        CDN_MODE="nginx"
+        EFF_TIER="loopback"
+        KCTL_TIER="nginx"
+        export XRAY_SKIP_NGINX_AUTO=1
+      else
+        AUTO_CDN_REASON="nginx 不可用或站点不可写: $(python3 -c 'import json,sys
+try: print(json.loads(sys.argv[1]).get("message") or "预检未通过")
+except Exception: print("预检未通过")' "${_auto_r:-{}}")"
+      fi
+    fi
+  fi
+  if [[ "$CDN_MODE" == "auto" ]]; then
+    CDN_MODE="off"
+    _cert_require_or_fail direct
+  fi
+fi
+
 # ---------------------------------------------------------------- dry-run
 if [[ "$DRY" == "1" ]]; then
   log "── dry-run：以下动作不会执行 ──"
@@ -967,8 +1130,8 @@ if [[ "$DRY" == "1" ]]; then
     _slug="$(_plan_slug)"
     _dp="$HERE/conf/lib/deploy.py"
     if [[ -f "$_dp" ]]; then
-      _spec="$(python3 -c 'import json,sys;print(json.dumps({"domain":sys.argv[1],"port":int(sys.argv[2]),"transport":sys.argv[3],"path":sys.argv[4],"slug":sys.argv[5],"dry_run":True},ensure_ascii=False))' \
-        "$DOMAIN" "$_cport" "xhttp" "/" "$_slug")"
+      _spec="$(python3 -c 'import json,sys;print(json.dumps({"domain":sys.argv[1],"port":int(sys.argv[2]),"transport":sys.argv[3],"path":sys.argv[4],"slug":sys.argv[5],"dry_run":True,"cert":sys.argv[6],"key":sys.argv[7]},ensure_ascii=False))' \
+        "$DOMAIN" "$_cport" "xhttp" "/" "$_slug" "$CERT_PATH" "$KEY_PATH")"
       if _r="$(python3 "$_dp" --apply-plan-json "$_spec" 2>/dev/null)"; then :; fi
       [[ -n "${_r:-}" ]] && printf '%s' "$_r" >"$WORK/cdn.json"
     fi
@@ -1013,8 +1176,10 @@ if [[ "$CDN_MODE" == "nginx" ]]; then
   _slug="$(_plan_slug)"
   [[ -n "$_slug" ]] || _slug="site"
   _ci="$(_planned_cdn_idx)"
-  _spec="$(python3 -c 'import json,sys;print(json.dumps({"domain":sys.argv[1],"port":int(sys.argv[2]),"transport":"xhttp","path":"/","slug":sys.argv[3],"dry_run":True},ensure_ascii=False))' \
-    "$DOMAIN" "${N_PORT[$_ci]}" "$_slug")"
+  # 证书缺失时先用 /dev/null 只探测"nginx 是否可用/站点是否冲突"，
+  # 真正的证书信任等级预检在下面 ok 之后单独做（保证"没 nginx"仍退 3）。
+  _spec="$(python3 -c 'import json,sys;print(json.dumps({"domain":sys.argv[1],"port":int(sys.argv[2]),"transport":"xhttp","path":"/","slug":sys.argv[3],"dry_run":True,"cert":sys.argv[4],"key":sys.argv[5]},ensure_ascii=False))' \
+    "$DOMAIN" "${N_PORT[$_ci]}" "$_slug" "${CERT_PATH:-/dev/null}" "${KEY_PATH:-/dev/null}")"
   _r=""; _rc=0
   if _r="$(python3 "$_dp" --apply-plan-json "$_spec" 2>"$WORK/nginx-pre.err")"; then _rc=0; else _rc=$?; fi
   _ok="$(python3 -c 'import json,sys
@@ -1025,7 +1190,22 @@ except Exception: print(False)' "${_r:-{\}}")"
 try: print(json.loads(sys.argv[1]).get("message") or "nginx 预检失败")
 except Exception: print("nginx 预检失败")' "${_r:-{\}}")"
     log "$(cat "$WORK/nginx-pre.err" 2>/dev/null)"
-    _finish 0 "$(case "$_rc" in 3) echo UNSUPPORTED;; 4) echo CONFLICT;; 6) echo NEED_MANUAL;; *) echo INTERNAL;; esac)" "$_msg" "$(case "$_rc" in 3|4|6|2) echo "$_rc";; *) echo 1;; esac)"
+    if [[ "$CDN_FALLBACK" == "skip" ]]; then
+      # 只跳过 CDN 入口：节点按原始 tier 继续建（默认 loopback 直连形态），
+      # 回执 applied=false + degraded=true，绝不声称 CDN 已配上。
+      log "[警告] --cdn nginx 预检失败，按 --cdn-fallback=skip 跳过 CDN 入口: $_msg"
+      CDN_SKIP_REASON="$_msg"
+      CDN_DEGRADED=1
+      CDN_MODE="off"
+      EFF_TIER="$TIER"
+      if [[ "$TIER" == "public" ]]; then KCTL_TIER="cdn"; else KCTL_TIER="loopback"; fi
+      unset XRAY_SKIP_NGINX_AUTO
+      _cert_require_or_fail direct
+    else
+      _finish 0 "$(case "$_rc" in 3) echo UNSUPPORTED;; 4) echo CONFLICT;; 6) echo NEED_MANUAL;; *) echo INTERNAL;; esac)" "$_msg" "$(case "$_rc" in 3|4|6|2) echo "$_rc";; *) echo 1;; esac)"
+    fi
+  else
+    _cert_require_or_fail nginx
   fi
 fi
 
@@ -1082,6 +1262,7 @@ for _idx in "${!N_TAG[@]}"; do
   _args=(server node create --json --no-reload --proto "$_proto" --preset "$_kidx"
          --tier "$KCTL_TIER" --tag "$_tag" --port "$_port")
   [[ -n "$DOMAIN" ]] && _args+=(--domain "$DOMAIN")
+  [[ -n "$CERT_PATH" ]] && _args+=(--cert "$CERT_PATH" --key "$KEY_PATH")
 
   _run_kctl "${_args[@]}"
   if [[ $KRC -ne 0 ]]; then
@@ -1216,8 +1397,12 @@ elif [[ "$CDN_MODE" == "argo" ]]; then
   python3 - "$_port0" >"$WORK/cdn.json" <<'PY'
 import json, sys
 print(json.dumps({"mode": "argo", "applied": False,
+                  "deployed": False, "tunnel_required": True,
                   "upstream": "127.0.0.1:%s" % sys.argv[1],
-                  "reason": "隧道与域名回写由 PCC 负责"}, ensure_ascii=False))
+                  "reason": "内核不自动登录/创建/启动 Argo 隧道；需要 PCC 用已有授权"
+                            "隧道调用 tunnel attach（需要 --argo-tunnel/--argo-host 与"
+                            " landing 登记），内核仅把节点摆成 127.0.0.1 回源形态"},
+                 ensure_ascii=False))
 PY
 else
   # --cdn nginx：建好节点后调用 deploy.apply_plan()（内部转 nginx_apply 的
@@ -1230,8 +1415,8 @@ else
   _path0="$(python3 -c 'import json,sys;print(json.loads(sys.argv[1]).get("path") or "/")' "$_info")"
   _slug="$(_plan_slug)"
   [[ -n "$_slug" ]] || _slug="site"
-  _spec="$(python3 -c 'import json,sys;print(json.dumps({"domain":sys.argv[1],"port":int(sys.argv[2]),"transport":sys.argv[3],"path":sys.argv[4],"slug":sys.argv[5]},ensure_ascii=False))' \
-    "$DOMAIN" "$_port0" "$_tr0" "$_path0" "$_slug")"
+  _spec="$(python3 -c 'import json,sys;print(json.dumps({"domain":sys.argv[1],"port":int(sys.argv[2]),"transport":sys.argv[3],"path":sys.argv[4],"slug":sys.argv[5],"cert":sys.argv[6],"key":sys.argv[7]},ensure_ascii=False))' \
+    "$DOMAIN" "$_port0" "$_tr0" "$_path0" "$_slug" "$CERT_PATH" "$KEY_PATH")"
   _r=""; _rc=0
   if _r="$(python3 "$_dp" --apply-plan-json "$_spec" 2>"$WORK/nginx.err")"; then _rc=0; else _rc=$?; fi
   [[ -n "$_r" ]] || _r='{"ok":false,"code":"INTERNAL","message":"deploy.py 无输出"}'
@@ -1248,7 +1433,13 @@ PY
     if (( _had_err )); then
       _add_error "" "$_msg" "$_code"
     fi
-    _finish 0 "$_code" "$_msg" "$(case "$_rc" in 3|4|6|2) echo "$_rc";; *) echo 1;; esac)"
+    if [[ "$CDN_FALLBACK" == "skip" ]]; then
+      log "[警告] --cdn nginx 落地失败，按 --cdn-fallback=skip 跳过 CDN 入口: $_msg"
+      CDN_SKIP_REASON="$_msg"
+      CDN_DEGRADED=1
+    else
+      _finish 0 "$_code" "$_msg" "$(case "$_rc" in 3|4|6|2) echo "$_rc";; *) echo 1;; esac)"
+    fi
   fi
 fi
 

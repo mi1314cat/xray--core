@@ -595,7 +595,7 @@ def _cors_options_lines(inner):
 
 def render_block(domain, port, block, cdn, transport, ind="    ", inner=None,
                 origin_tls=False, origin_sni="",
-                 path="/"):
+                 origin_ca="", path="/"):
     """生成 location 级片段 (带缩进和标记)。
 
     CDN 和传输方式决定要哪些 location —— 没有 CDN 就不写 resolve,
@@ -651,6 +651,9 @@ def render_block(domain, port, block, cdn, transport, ind="    ", inner=None,
         if origin_tls:
             L.append(f"{inner}grpc_ssl_server_name on;")
             L.append(f"{inner}grpc_ssl_name {origin_sni or '$host'};")
+            L.append(f"{inner}grpc_ssl_verify on;")
+            if origin_ca:
+                L.append(f"{inner}grpc_ssl_trusted_certificate {origin_ca};")
         L.append(f"{inner}grpc_set_header Host $host;")
         L.append(f"{inner}grpc_set_header X-Real-IP $remote_addr;")
         L.append(f"{inner}grpc_set_header X-Forwarded-For $proxy_add_x_forwarded_for;")
@@ -675,6 +678,9 @@ def render_block(domain, port, block, cdn, transport, ind="    ", inner=None,
             L.append(f"{ind}location {path} {{")
             L.append(f"{inner}proxy_pass https://127.0.0.1:{port};")
             L.append(f"{inner}proxy_ssl_server_name on;")
+            L.append(f"{inner}proxy_ssl_verify on;")
+            if origin_ca:
+                L.append(f"{inner}proxy_ssl_trusted_certificate {origin_ca};")
             if origin_sni:
                 L.append(f"{inner}proxy_ssl_name {origin_sni};")
             else:
@@ -1105,7 +1111,29 @@ def reload(nginx, docker, bak, path):
 PCC_MANAGED_PREFIX = "# pcc-managed: "
 
 
-def _managed_site_text(domain, port, transport, path="/"):
+def _managed_docker_path(docker, host_path):
+    """宿主机证书路径 → nginx 容器内路径；不在挂载里返回空串。"""
+    if not docker:
+        return host_path
+    r = subprocess.run(
+        ["docker", "inspect", docker, "--format",
+         "{{range .Mounts}}{{.Source}}\t{{.Destination}}{{println}}{{end}}"],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        return ""
+    real = os.path.realpath(host_path)
+    for line in (r.stdout or "").splitlines():
+        if "\t" not in line:
+            continue
+        src, dst = line.split("\t", 1)
+        src_real = os.path.realpath(src)
+        if real == src_real or real.startswith(src_real.rstrip("/") + "/"):
+            rel = real[len(src_real):].lstrip("/")
+            return dst.rstrip("/") + ("/" + rel if rel else "")
+    return ""
+
+
+def _managed_site_text(domain, port, transport, path="/", cert="", key=""):
     p = norm_path(path)
     if transport == "grpc":
         loc = (
@@ -1130,8 +1158,11 @@ def _managed_site_text(domain, port, transport, path="/"):
         f"# pcc-managed: {{slug}} v1\n"
         f"# 由 install-preset.sh --cdn nginx 生成；卸载请用 --cdn-remove <slug>。\n"
         f"server {{\n"
-        f"    listen 80;\n"
+        f"    listen 443 ssl;\n"
         f"    server_name {domain};\n"
+        f"    ssl_certificate     {cert};\n"
+        f"    ssl_certificate_key {key};\n"
+        f"    ssl_protocols TLSv1.2 TLSv1.3;\n"
         f"{loc}"
         f"}}\n"
     )
@@ -1184,7 +1215,8 @@ def _managed_file_marker(path, docker):
 
 
 def apply_managed_site(domain, port, transport="xhttp", path="/", slug=None,
-                       docker=None, dry_run=False, backup_root=None):
+                       docker=None, dry_run=False, backup_root=None,
+                       cert="", key=""):
     """给 install-preset 用的"独立托管站点"入口（返回 dict，不抛异常）。
 
     返回键：ok/code/message/host/snippet/existing_sites/conflicts/backup/
@@ -1223,6 +1255,30 @@ def apply_managed_site(domain, port, transport="xhttp", path="/", slug=None,
         if not explicit_roots and not os.path.isfile("/etc/nginx/nginx.conf"):
             return _fail("UNSUPPORTED",
                          "本机没有可用的 nginx：/etc/nginx/nginx.conf 不存在")
+    # CDN 回源站点必须是 HTTPS：不再默认写 listen 80 明文（Cloudflare Flexible
+    # 之外无法工作，且与 Full/Full(strict) 的证书要求冲突）。
+    cert = str(cert or "").strip()
+    key = str(key or "").strip()
+    if not cert or not key:
+        return _fail("NEED_MANUAL",
+                     "--cdn nginx 需要 --cert-path 与 --key-path 指向一对证书/私钥"
+                     "（公网受信 CA 或 Cloudflare Origin CA；不再默认生成明文 HTTP 站点）")
+    if not os.path.isfile(cert) or not os.path.isfile(key):
+        return _fail("NEED_MANUAL", f"证书或私钥不存在：cert={cert} key={key}")
+    cert_c = _managed_docker_path(docker, cert) if docker else cert
+    key_c = _managed_docker_path(docker, key) if docker else key
+    if docker and (not cert_c or not key_c):
+        return _fail("NEED_MANUAL",
+                     f"证书/私钥不在 nginx 容器 {docker} 的挂载里（容器内读不到）："
+                     f"cert={cert} → {cert_c or '无映射'}，key={key} → {key_c or '无映射'}")
+    if docker:
+        for label, path in (("证书", cert_c), ("私钥", key_c)):
+            r = subprocess.run(["docker", "exec", docker, "test", "-r", path],
+                               capture_output=True)
+            if r.returncode != 0:
+                return _fail("NEED_MANUAL",
+                             f"{label}在 nginx 容器 {docker} 内不可读：{path}")
+
     roots = _managed_roots(docker)
     if not roots:
         return _fail("UNSUPPORTED",
@@ -1254,7 +1310,8 @@ def apply_managed_site(domain, port, transport="xhttp", path="/", slug=None,
                      existing_sites=existing, conflicts=conflicts,
                      existing_site_files=existing_detail)
 
-    body = _managed_site_text(domain, port, transport, path)
+    body = _managed_site_text(domain, port, transport, path,
+                              cert=cert_c, key=key_c)
     body = body.replace("# pcc-managed: {slug} v1", marker)
     data = body.encode("utf-8")
 
@@ -1332,12 +1389,14 @@ def apply_managed_site(domain, port, transport="xhttp", path="/", slug=None,
                      existing_sites=existing, backup=bdir,
                      reason="nginx_reload_failed")
 
-    # ---- e. 回读 HTTP 状态（失败只 warn，不改退出码） ----
+    # ---- e. 回读 HTTPS 状态（校验对端证书，失败只 warn，不改退出码） ----
     verify = {}
     try:
         r = subprocess.run(
             ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
-             "--max-time", "5", "-H", f"Host: {domain}", "http://127.0.0.1/"],
+             "--max-time", "5", "--cacert", cert,
+             "--resolve", f"{domain}:443:127.0.0.1",
+             f"https://{domain}/"],
             capture_output=True, text=True, timeout=10)
         code = (r.stdout or "").strip()
         if code:
@@ -1546,6 +1605,18 @@ def apply(args):
                       args.nginx, args.docker, True, keep=args.keep,
                       same_as_before=raw)
 
+    origin_ca = str(getattr(args, "origin_ca", "") or "").strip()
+    if origin_ca:
+        if not os.path.isfile(origin_ca):
+            print(f"[错误] --origin-ca 文件不存在: {origin_ca}", file=sys.stderr)
+            return 2
+        if args.docker:
+            mapped = _managed_docker_path(args.docker, origin_ca)
+            if not mapped:
+                print(f"[错误] --origin-ca {origin_ca} 不在 nginx 容器 "
+                      f"{args.docker} 的挂载里（容器内读不到）", file=sys.stderr)
+                return 2
+            origin_ca = mapped
     if args.upstream_port:
         block = render_upstream(domain, args.upstream_port)
     else:
@@ -1558,6 +1629,7 @@ def apply(args):
         block = render_block(domain, args.port, args.block,
                              args.cdn, args.transport,
                              origin_tls=args.origin_tls, origin_sni=args.origin_sni,
+                             origin_ca=origin_ca,
                              ind=" " * (args.indent or 4),
                              path=path_wanted or "/")
 
@@ -1584,6 +1656,7 @@ def apply(args):
                              args.transport, ind=detect_indent(lines, e),
                              origin_tls=args.origin_tls,
                              origin_sni=args.origin_sni,
+                             origin_ca=origin_ca,
                              path=path_wanted or "/")
 
     # 回源打的是 443 (或 CDN 回源端口)。选到了非 TLS 块也不拒绝 —— 用户可能
@@ -1875,6 +1948,9 @@ def main():
                    help="回源走 TLS (xray inbound 自带证书时必须开; 照 SB 的双层 TLS)")
     p.add_argument("--origin-sni", default="",
                    help="回源 SNI; 留空用 $host")
+    p.add_argument("--origin-ca", default="",
+                   help="回源 TLS 的信任锚（节点证书文件；自签/Cloudflare Origin CA "
+                        "必须给，否则只按系统 CA 校验，回源会 502）")
     p.add_argument("--remove", action="store_true", help="移除本工具插入的内容")
     p.add_argument("--all", dest="remove_all", action="store_true",
                    help="配合 --remove: 明确表示「该域名下所有路径都摘掉」"

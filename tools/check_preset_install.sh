@@ -60,6 +60,25 @@ print(eval(sys.argv[2], {"json": json, "d": d}))
 PY
 }
 
+# ---------------------------------------------------------------- 测试证书
+# --cdn nginx 现在要求 HTTPS 站点证书，且证书预检要求受信 CA（自签会被拒）。
+# 这里造一个临时 CA + 由它签发的叶子证书，并用 SSL_CERT_FILE 让预检信任它。
+make_test_cert() { # <目录> <域名> → 输出 ca/cert/key 路径到全局变量
+  CERT_DIR="$1"; CERT_DOMAIN="$2"
+  mkdir -p "$CERT_DIR"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -keyout "$CERT_DIR/ca.key" -out "$CERT_DIR/ca.pem" -days 365 \
+    -subj "/CN=pcc-check-ca" >/dev/null 2>&1
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -keyout "$CERT_DIR/leaf.key" -out "$CERT_DIR/leaf.csr" \
+    -subj "/CN=$CERT_DOMAIN" >/dev/null 2>&1
+  printf 'subjectAltName=DNS:%s\n' "$CERT_DOMAIN" >"$CERT_DIR/ext.cnf"
+  openssl x509 -req -in "$CERT_DIR/leaf.csr" -CA "$CERT_DIR/ca.pem" \
+    -CAkey "$CERT_DIR/ca.key" -CAcreateserial -out "$CERT_DIR/leaf.crt" \
+    -days 30 -extfile "$CERT_DIR/ext.cnf" >/dev/null 2>&1
+  CERT_CA="$CERT_DIR/ca.pem"; CERT_CRT="$CERT_DIR/leaf.crt"; CERT_KEY="$CERT_DIR/leaf.key"
+}
+
 # ---------------------------------------------------------------- ① --help
 group "① --help"
 bash "$IPS" --help >"$TMP/help.out" 2>"$TMP/help.err"; rc=$?
@@ -277,9 +296,12 @@ esac
 exit 0
 NGXEOF
   chmod +x "$NGX/bin/nginx"
+  make_test_cert "$TMP/cert10" nginx-check.test
   env NGINX_CONF_ROOTS="$NGX/conf.d" PCC_NGINX_BIN="$NGX/bin/nginx" \
       PCC_NGINX_BACKUP_DIR="$NGX/backups" FAKE_NGINX_LOG="$NGX/nginx.log" \
+      SSL_CERT_FILE="$CERT_CA" \
       bash "$IPS" --json --preset socks --tag-prefix chkngx --domain nginx-check.test \
+        --cert-path "$CERT_CRT" --key-path "$CERT_KEY" \
         --cdn nginx >"$TMP/ngx.out" 2>"$TMP/ngx.err"; rc=$?
   [[ $rc -eq 0 ]] && pass "--cdn nginx 退出码 0" || fail "--cdn nginx 退出码 $rc（$(tail -2 "$TMP/ngx.err" | tr '\n' ' ')）"
   SNIP="$NGX/conf.d/pcc-nginx-check.test.conf"
@@ -321,10 +343,13 @@ esac
 exit 0
 NGXEOF
   chmod +x "$NGXF/bin/nginx"
+  make_test_cert "$TMP/cert11" nginx-fail.test
   env NGINX_CONF_ROOTS="$NGXF/conf.d" PCC_NGINX_BIN="$NGXF/bin/nginx" \
       PCC_NGINX_BACKUP_DIR="$NGXF/backups" FAKE_NGINX_LOG="$NGXF/nginx.log" \
       FAKE_NGX_ROOT="$NGXF/conf.d" \
+      SSL_CERT_FILE="$CERT_CA" \
       bash "$IPS" --json --preset socks --tag-prefix chkfail --domain nginx-fail.test \
+        --cert-path "$CERT_CRT" --key-path "$CERT_KEY" \
         --cdn nginx >"$TMP/fail.out" 2>"$TMP/fail.err"; rc=$?
   [[ $rc -eq 6 ]] && pass "nginx -t 失败退 6" || fail "nginx -t 失败退出码 $rc（期望 6）"
   [[ ! -f "$NGXF/conf.d/pcc-nginx-fail.test.conf" ]] && pass "坏片段已删除" \

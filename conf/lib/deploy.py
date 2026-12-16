@@ -1297,13 +1297,14 @@ def _emit_products(r, conf_dir, share_dir, tag):
 # 是"往已有站点插 location"的旧形态；preset 的 `--cdn nginx` 要的是独立的
 # `conf.d/pcc-<slug>.conf`，所以显式转调 apply_managed_site。
 def apply_plan(domain, port, transport="xhttp", path="/", slug=None,
-               docker=None, dry_run=False, backup_root=None):
+               docker=None, dry_run=False, backup_root=None,
+               cert="", key=""):
     """建/更新 `pcc-<slug>.conf`；返回 dict（ok/code/snippet/...）。"""
     import nginx_apply
     return nginx_apply.apply_managed_site(
         domain=domain, port=int(port), transport=transport, path=path,
         slug=slug, docker=docker, dry_run=bool(dry_run),
-        backup_root=backup_root)
+        backup_root=backup_root, cert=cert, key=key)
 
 
 def remove_plan(slug, docker=None, dry_run=False, backup_root=None):

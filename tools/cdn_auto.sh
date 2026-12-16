@@ -100,6 +100,11 @@ for f in sys.argv[1:]:
         xh = ss.get("xhttpSettings") or {}
         dl = xh.get("downloadSettings") or {}
         path = (xh.get("path") or "/")
+        _tls = ss.get("tlsSettings") if isinstance(ss.get("tlsSettings"), dict) else {}
+        _ocert = ""
+        for _c in (_tls.get("certificates") or []):
+            if isinstance(_c, dict) and _c.get("certificateFile"):
+                _ocert = str(_c.get("certificateFile")); break
 
         # ★ 直接读**生成出来的 downloadSettings**, 不再从外部变量推。
         #
@@ -150,13 +155,14 @@ for f in sys.argv[1:]:
             # 第六列: 回源是否 TLS —— 由**片段自己的** security 决定, 不再
             # 无条件开。tls 才是双层 TLS (xray 自带证书), none 必须明文回源。
             _otls = "1" if (ss.get("security") or "none") == "tls" else "0"
-            rows.append((d_, port, tr, dl_dom if is_dl_tls else "", path, _otls))
+            rows.append((d_, port, tr, dl_dom if is_dl_tls else "", path, _otls, _ocert))
 print("\n".join("|".join(r) for r in rows))
 PY
 }
 
-_cd_apply() {                     # <dom> <port> <tr> <cdn> <dl> <path> <origin_tls> [dry]
+_cd_apply() {                     # <dom> <port> <tr> <cdn> <dl> <path> <origin_tls> [dry] [origin_ca]
     local dom="$1" port="$2" tr="$3" cdn="$4" dl="$5" path="${6:-}" otls="${7:-}" dry="${8:-}"
+    local ocert="${9:-}"
     _cdlib_resolve || return 1
     local apy="$_CDLIB_DIR/lib/nginx_apply.py"
     [[ -r "$apy" ]] || { printf '[Error] 找不到 nginx_apply.py\n' >&2; return 1; }
@@ -197,6 +203,11 @@ _cd_apply() {                     # <dom> <port> <tr> <cdn> <dl> <path> <origin_
     #   对明文入站加它是 https → 明文端口, 回源 502。
     if [[ "$otls" == "1" ]]; then
         a+=(--origin-tls --origin-sni "$dom")
+        if [[ -n "$ocert" && -f "$ocert" ]]; then
+            a+=(--origin-ca "$ocert")
+        else
+            printf '[提示] 回源 TLS 节点没有可用的 certificateFile；按系统 CA 校验（自签/Origin CA 会 502）\n' >&2
+        fi
     fi
     python3 "$apy" "${a[@]}" 2>&1
 }
@@ -219,8 +230,8 @@ x_cdn_autosetup() {
     local rows; rows=$(_CD_SKIP_LOOPBACK=1 _cd_scan "$@")
     [[ -z "$rows" ]] && return 0                       # 照抄 SB: 没 CDN 就安静
 
-    local n=0 d0 port tr dl2 npath otls
-    while IFS='|' read -r d0 port tr dl2 npath otls; do
+    local n=0 d0 port tr dl2 npath otls ocert
+    while IFS='|' read -r d0 port tr dl2 npath otls ocert; do
         [[ -n "$d0" ]] && n=$((n+1))
     done <<< "$rows"
     [[ $n -eq 0 ]] && return 0
@@ -236,12 +247,12 @@ x_cdn_autosetup() {
     # 做完两个域名, 所以把"已经作为别人下行出现过"的域名跳过 —— 去重要
     # 连**端口与 path** 一起比, 只比域名会漏节点。
     local -a paired=()
-    while IFS='|' read -r d0 port tr dl2 npath otls; do
+    while IFS='|' read -r d0 port tr dl2 npath otls ocert; do
         [[ -n "$dl2" ]] && paired+=("$dl2@$port@$npath")
     done <<< "$rows"
 
     local ok=0 bad=0
-    while IFS='|' read -r d0 port tr dl2 npath otls; do
+    while IFS='|' read -r d0 port tr dl2 npath otls ocert; do
         [[ -z "$d0" ]] && continue
         if [[ -z "$dl2" ]]; then
             local skip=0 q
@@ -250,7 +261,7 @@ x_cdn_autosetup() {
         fi
         # 行内第一列就是**这个域名**, 下行域名在第四列 —— 双域名时 nginx_apply
         # 会为两个域名各找站点文件各插一段 (它们的 server 块本来就分开)。
-        if _cd_apply "$d0" "$port" "$tr" "1" "$dl2" "$npath" "$otls" "$dry"; then
+        if _cd_apply "$d0" "$port" "$tr" "1" "$dl2" "$npath" "$otls" "$dry" "$ocert"; then
             ok=$((ok+1))
         else
             bad=$((bad+1))

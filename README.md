@@ -27,6 +27,39 @@ bash <(curl -Ls .../install.sh) --status      # 只报告状态，什么都不�
 > `install.sh` 只是把两个入口接在一起，两个入口本身仍可单独跑：
 > 服务端 `xray-panel.sh`、客户端 `Client/l.sh`（见 [Client/README.md](Client/README.md)）。
 
+服务端首次安装会由 `install.sh` 调仓库唯一的 `bin/xray_install.sh`，落齐
+Xray 内核、`xrayls.service`、`conf/00-base.json`、`conf/lib`、`presets`、
+`install-preset.sh`、`bin/xray_install.sh`、`uninstall_xray.sh`、面板与 `kctl.sh`；
+已有安装不会重装内核、不会覆盖 `conf/` 下已有节点片段（脚本层覆盖前会备份）。
+失败会自动回滚本次换过的内核，安装/更新/卸载日志分别落在安装根 `log/` 与
+安装根父目录的 `xray-uninstall-*.log`。
+
+### 非交互 / 自动化
+
+```bash
+# 安装服务端（默认角色；不进入交互面板）
+bash install.sh --mode install --role server --yes
+
+# 更新已安装角色（不指定 --role 时更新所有已装角色）
+bash install.sh --mode update --role server --yes
+
+# 卸载（必须 --yes 或 --non-interactive；--role 在两端都装时必须指定）
+bash install.sh --mode uninstall --role server --yes
+bash install.sh --mode uninstall --role server --dry-run   # 只预演
+
+# 兼容现有约定：位置参数 + --yes
+bash install.sh server --yes
+bash install.sh client --yes
+```
+
+- `--non-interactive` 与 `--yes` 等价：跳过确认、禁止进入交互面板；失败返回非零。
+- `--mode install` 默认服务端；`--mode update` 自动更新已安装角色；
+  `--mode uninstall` 只有一端安装时自动判定，两端都在时要求显式 `--role`。
+- `bin/xray_install.sh` 的完整安装/更新流程本身不读 stdin，可直接非交互调用；
+  只有 `bin/xray_install.sh rollback` 不带版本号时才提示选择版本。
+- 安装源优先用仓库检出或 `XRAY_SCRIPTS_SRC`，否则取 GitHub 归档
+  （`XRAY_ARCHIVE_URL` 可指定本地 tar.gz / `file://`，用于离线安装）。
+
 ## 无交互预设安装
 
 安装根自带 `install-preset.sh` 与 `presets/`，一条命令按档装一整套：

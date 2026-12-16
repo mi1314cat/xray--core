@@ -167,7 +167,32 @@ x_share_ensure() {
 # 适配器透传。适配器的 stdout 只放数据, 所以可以直接接。
 _x_share_api() { SHARE_PROVIDER=xray python "$SHARE_CLIENT" "$@"; }
 
-_x_share_list() { _x_share_api list 2>/dev/null; }
+# 列出 X 自己的分享。provider=xray 只是命名空间: PCC 也在同一个 provider
+# 下建分享。所有权在 meta.owner: "xray" (新) 或 owner 缺失且 tags 非空
+# (X 旧记录); PCC 记录 (owner="pcc" 或旧记录无 tags) 一律跳过, 不会被
+# refresh / revoke / 改有效期 / 删链接碰到。
+_x_share_list() {
+    local raw; raw=$(_x_share_api list 2>/dev/null)
+    [[ -z "$raw" ]] && return 0
+    printf '%s' "$raw" | python -c '
+import sys, json
+raw = sys.stdin.read()
+if not raw.strip():
+    raise SystemExit(0)
+try:
+    recs = json.loads(raw)
+except Exception:
+    sys.stdout.write(raw); raise SystemExit(0)
+out = []
+for r in recs:
+    m = r.get("meta") or {}
+    owner = str(m.get("owner") or "")
+    tags = m.get("tags") or []
+    if owner == "xray" or (not owner and tags):
+        out.append(r)
+print(json.dumps(out, ensure_ascii=False))
+' 2>/dev/null
+}
 
 # 编号 / token / 前缀 / 名称 -> 完整 token
 _x_share_find() {
@@ -434,7 +459,7 @@ import json, os, sys
 sys.path.insert(0, os.environ["LIB"])
 import share_payload
 tags = sys.argv[1:]
-print(json.dumps({"name": tags[0], "tags": tags[1:],
+print(json.dumps({"name": tags[0], "tags": tags[1:], "owner": "xray",
                   "payload_schema": share_payload.PAYLOAD_SCHEMA},
                  ensure_ascii=False))
 ' "$name" "${tags[@]}")
@@ -639,7 +664,7 @@ except Exception: print("")' 2>/dev/null)
             newmeta=$(python -c '
 import json, sys
 name, tags, sch = sys.argv[1], sys.argv[2].split(","), sys.argv[3]
-m = {"name": name, "tags": tags}
+m = {"name": name, "tags": tags, "owner": "xray"}
 if sch:
     m["payload_schema"] = int(sch)
 print(json.dumps(m, ensure_ascii=False))' "$name" "$tags" "${want:-$schema}")
@@ -1223,7 +1248,7 @@ for t in json.loads(sys.argv[1]): print(t)' "$tags_json")
         [[ "$exp" != "0" ]] && ttl=$((exp - now))
         meta=$(python -c '
 import json, sys
-print(json.dumps({"name": sys.argv[1], "tags": json.loads(sys.argv[2])}, ensure_ascii=False))' "$name" "$tags_json")
+print(json.dumps({"name": sys.argv[1], "tags": json.loads(sys.argv[2]), "owner": "xray"}, ensure_ascii=False))' "$name" "$tags_json")
 
         local -a extra=()
         [[ "$ttl" -gt 0 ]] && extra+=(--ttl "$ttl")
@@ -1500,73 +1525,29 @@ share_regen_token() {
     max=$(_x_share_field "$old" max_uses);  [[ "$max"  =~ ^[0-9]+$ ]] || max=0
     exp=$(_x_share_field "$old" expires_at); [[ "$exp" =~ ^[0-9]+$ ]] || exp=0
 
-    # ★ 内容走临时文件 + --content-file, 不走 --content。
-    #   订阅是整份 base64 (节点多时几十 KB), 塞进 argv 会撞 ARG_MAX,
-    #   到那时才报 "Argument list too long", 完全看不出是哪一步撑爆的。
-    local tf; tf=$(mktemp /tmp/.xshare-regen.XXXXXX) || { die "建临时文件失败"; }
-    if ! _x_share_api get --token "$old" 2>/dev/null | python -c '
-import sys, json
-try: d = json.load(sys.stdin)
-except Exception: raise SystemExit(1)
-sys.stdout.write(d.get("content") or "")
-' >"$tf" 2>/dev/null; then
-        rm -f "$tf"; die "读不到旧链接内容 —— **旧地址未动**, 可继续使用"
-    fi
-    if [[ ! -s "$tf" ]]; then
-        rm -f "$tf"
-        die "旧链接内容为空 —— **旧地址未动**。多半是内容已过期, 建议用「刷新分享内容」后再换"
-    fi
-
-    # tags 必须按 JSON 取 —— _x_share_field 走的是 python print(), 数组出来是
-    # ['a', 'b'] (单引号), 喂给 json.loads 直接炸。
-    local tags_json
-    tags_json=$(_x_share_api get --token "$old" 2>/dev/null | python -c '
-import sys, json
-try: d = json.load(sys.stdin)
-except Exception: d = {}
-m = d.get("meta") or {}
-print(json.dumps(m.get("tags") or [], ensure_ascii=False))
-' 2>/dev/null)
-    [[ "$tags_json" == "["* ]] || tags_json="[]"
-
     ui_box "重新生成 Token"
     ui_kv "名称" "$name"
     ui_kv "次数上限" "$max"
     ui_kv "到期" "$(( exp > 0 ? exp : 0 ))"
     echo >&2
     ui_note "新地址生成后, 旧地址立刻失效 (已导入的客户端要重新拉一次)"
-    ui_confirm "确认换一条新地址?" || { rm -f "$tf"; ui_note "已取消"; return 0; }
+    ui_confirm "确认换一条新地址?" || { ui_note "已取消"; return 0; }
 
-    local meta
-    meta=$(python -c '
-import json, sys
-print(json.dumps({"name": sys.argv[1], "tags": json.loads(sys.argv[2])}, ensure_ascii=False))' \
-        "$name" "$tags_json")
-
-    # 先建 —— 建不出来就什么都不动
-    local out; out=$(_x_share_api create --type node --content-file "$tf" \
-        --ttl 0 --max-uses "$max" --meta "$meta" 2>&1)
-    local rc=$?
+    # ★ 公共服务现在有原子 rotate: 同一记录原地换 token, content / meta /
+    #   有效期 / 次数 / 已用次数全部原样保留。旧实现先 GET 取 content
+    #   (单条元数据 public_view 不给 content) 再 create(ttl=0) + delete ——
+    #   既读不到内容, 还会把链接变成永久并把计数清零。
+    local out rc
+    out=$(_x_share_api rotate --token "$old" 2>&1)
+    rc=$?
     if (( rc != 0 )); then
-        rm -f "$tf"
-        die "新令牌创建失败: $(printf '%s' "$out" | tail -1) —— **旧地址未动**, 可继续使用"
+        die "换 token 失败: $(printf '%s' "$out" | tail -1) —— **旧地址未动**, 可继续使用"
     fi
     new=$(printf '%s' "$out" | python -c '
 import sys, json
 try: print(json.load(sys.stdin).get("token") or "")
 except Exception: print("")' 2>/dev/null)
-    rm -f "$tf"
-    [[ -n "$new" ]] || die "新令牌创建失败 (没拿到 token) —— **旧地址未动**, 可继续使用"
-
-    # 建成功了才动旧的
-    if ! _x_share_api delete --token "$old" >/dev/null 2>&1; then
-        warn "新地址已生成, 但旧记录删除失败 —— 旧地址仍然可用, 建议手动清理"
-    fi
-    if (( exp > 0 )); then
-        _x_share_api update --token "$new" --expires-at "$exp" >/dev/null 2>&1 \
-            || warn "到期时间没带上 (新地址变成永久)"
-    fi
-
+    [[ -n "$new" ]] || die "换 token 失败 (没拿到新 token) —— **旧地址未动**, 可继续使用"
     ok "新地址已生成, 旧地址已作废"
     share_show_url "$new"
 }

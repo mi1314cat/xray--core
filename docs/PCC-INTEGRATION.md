@@ -104,6 +104,7 @@ PCC (kernelcli)
 | `server.config.validate` | `conf/` 存在 **且** 找到 `xray` 二进制（`XRAY_BIN` → `$XRAY_BASE/xrayls` → `$XRAY_BASE/bin/xray` → `$ROOT/bin/xray` → `/usr/local/bin/xray` → `/usr/bin/xray` → PATH） | 无内核 → `supported:false` + `reason`（不是"配置坏了"） |
 | `server.node.export` | 只需 `conf/` 存在（纯读片段，不需要内核） | 缺 `conf/` → `supported:false` |
 | `server.stats` | `conf/` 存在 **且** 找得到 `xray` 二进制（写入后要跑 `xray run -test`）；**不要求** systemd 单元 | 缺 `conf/` 或内核 → `supported:false` + `reason`（`default:"off"`） |
+| `server.upgrade` | `conf/` 存在 **且** 本机有 `bin/xray_install.sh`（安装器现已随服务端安装落到安装根；也接受 kctl 同目录的 `_script_dir/bin`） | 缺 → `supported:false` + `reason`（缺升级入口）；只装 latest，`--to` 只能等于 latest |
 | `service.control` | 恒 `true`（角色判不了时命令自身返回 3） | — |
 | `server.nodes` | `conf/` 存在 | 无 `conf/lib/nodes.py` → 降级只读解析，`degraded:true` |
 | `client.*` | `XBD_BIN` 可执行 **且** `CLIENT_PREFIX/nodes` 存在 | 缺任一 → 全部 `false` |

@@ -47,7 +47,7 @@ XRAY_REPO_API="https://api.github.com/repos/XTLS/Xray-core/releases/latest"
 XRAY_INSTALLER="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
 BASE_CONF="$CONF_DIR/00-base.json"
 STEP_TOTAL=7
-TMP="/tmp/xray_install.$$"
+TMP="${TMPDIR:-/tmp}/xray_install.$$"
 
 # ---------------------------------------------------------
 # 内核备份 / 回退
@@ -66,6 +66,9 @@ TMP="/tmp/xray_install.$$"
 #   看起来像"它正在安装内核", 用户根本不敢按。
 # ---------------------------------------------------------
 CORE_BACKUP_KEEP=5
+# 更新过程中失败时用来回退的"更新前内核"备份（只在本次真的换了内核时才设置）。
+PREV_CORE_BACKUP=""
+CORE_ROLLBACK_ARMED=0
 
 # 内核版本 —— 直接问二进制, 不依赖脚本后面定义的 current_version()
 _core_version_of() { # <二进制路径>
@@ -82,9 +85,11 @@ backup_current_core() {
     local dest="$CORE_BACKUP_DIR/xray-$v"
     if [[ -f "$dest" ]]; then
         print_info "已有 ${v} 的内核备份，不重复备份"
+        PREV_CORE_BACKUP="$dest"
     elif cp -f "$BIN" "$dest" 2>/dev/null; then
         chmod +x "$dest"
         print_info "已备份当前内核：${v}"
+        PREV_CORE_BACKUP="$dest"
     else
         print_warn "内核备份失败（$dest），本次更新将无法回退"
     fi
@@ -104,6 +109,33 @@ list_core_backups() {
             "$(date -r "$f" '+%Y-%m-%d %H:%M' 2>/dev/null)"
     done
     [[ $found -eq 1 ]] || print_info "还没有内核备份（第一次更新时才会创建）"
+}
+
+# 更新失败时自动恢复"更新前内核"。只在本次确实备份过旧内核、且新内核替换
+# 之后才武装；没有旧内核的全新安装没有可回滚的对象，不假装回滚。
+_auto_rollback_core() {
+    local bak="${PREV_CORE_BACKUP:-}" oldver
+    [[ -n "$bak" && -f "$bak" ]] || return 0
+    oldver="$(basename "$bak" | sed 's/^xray-//')"
+    print_warn "安装/更新失败，自动回滚内核到 ${oldver} ..."
+    if cp -f "$bak" "$BIN" 2>/dev/null && chmod +x "$BIN" 2>/dev/null; then
+        print_info "内核已回滚：$(_core_version_of "$BIN")"
+        if [[ "$INSTALL_DIR" == "/root/catmi/xray" ]]; then
+            if systemctl restart "$SERVICE_NAME" >/dev/null 2>&1; then
+                sleep 1
+                if systemctl is-active --quiet "$SERVICE_NAME"; then
+                    print_info "旧内核服务已恢复运行"
+                else
+                    print_warn "旧内核已恢复，但服务未保持运行，请检查 journalctl -u ${SERVICE_NAME}"
+                fi
+            else
+                print_warn "旧内核已恢复，但 systemd 重启失败，请检查 journalctl -u ${SERVICE_NAME}"
+            fi
+        fi
+    else
+        print_warn "内核自动回滚失败（写不进 ${BIN}）；备份在 ${bak}，可手动执行：bash ${BASH_SOURCE[0]:-$0} rollback ${oldver}"
+    fi
+    return 0
 }
 
 rollback_core() {
@@ -176,6 +208,9 @@ SCRIPTS_MANIFEST=(
     "xray-panel.sh"
     "kctl.sh"
     "install-preset.sh"
+    "bin/xray_install.sh"
+    "uninstall_xray.sh"
+    "VERSION"
     "tools/check_preset_install.sh"
     "conf/node.sh"
     "conf/mknode.sh"
@@ -260,7 +295,7 @@ scripts_deploy() {  # [--dry-run]
         local s="$src/$rel" d="$INSTALL_DIR/$rel" mode=0755
         case "$rel" in
             *.py) mode=0644 ;;
-            *.conf|*.md) mode=0644 ;;
+            *.conf|*.md|VERSION) mode=0644 ;;
         esac
         existed=0
         [[ -f "$d" ]] && existed=1
@@ -348,6 +383,10 @@ trap 'rm -rf "$TMP"' EXIT
 die() {
     print_error "$1"
     print_error "失败命令：$2"
+    if [[ "${CORE_ROLLBACK_ARMED:-0}" == "1" ]]; then
+        CORE_ROLLBACK_ARMED=0
+        _auto_rollback_core
+    fi
     print_error "建议排查：journalctl -u ${SERVICE_NAME} -b --no-pager"
     exit 1
 }
@@ -519,6 +558,8 @@ else
         print_info "开始安装/更新内核 ${CUR_VER:-无} -> ${LAT_VER}"
         # 更新前留一份 —— 官方安装脚本会直接覆盖, 不留备份就真的退不回去了
         backup_current_core
+        # 本次确实有旧内核备份才武装自动回滚（全新安装没有可退的版本）
+        [[ -n "$PREV_CORE_BACKUP" && -f "$PREV_CORE_BACKUP" ]] && CORE_ROLLBACK_ARMED=1
         if ! install_core; then
             die "Xray 内核安装/更新失败" "bash <(curl $XRAY_INSTALLER) @ install"
         fi
@@ -675,6 +716,7 @@ if [[ "$INSTALL_DIR" == "/root/catmi/xray" ]]; then
     fi
     print_info "服务运行中：systemctl status $SERVICE_NAME"
 fi
+CORE_ROLLBACK_ARMED=0
 
 echo -e "${GREEN}------------------------------${PLAIN}"
 echo -e "${GREEN}Xray 内核安装完成${PLAIN}"
