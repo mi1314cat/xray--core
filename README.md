@@ -118,7 +118,7 @@ body 保持纯 base64 —— 订阅解析器按整段解码，body 里多一行�
 
 | | 形态 | 用在哪 |
 |---|---|---|
-| **内部 tag** | `x-<协议><两位编号>-<安全>[-CDN]`<br>如 `x-vless01-TLS`、`x-trojan02-REALITY` | 配置片段里的 `tag`、片段文件名、分享链接的归属判定 —— 必须是稳定的 ASCII |
+| **内部 tag** | `x-<协议><两位编号>-<安全>[-CDN]`<br>如 `x-vless01-TLS`、`x-trojan02-REALITY` | 配置片段里的 `tag`、片段文件名、分享链接的归属判定 —— 必须是稳定的 ASCII。**只有真能走 Cloudflare 橙云的节点才带 `-CDN`**（TLS + xhttp/ws/httpupgrade/grpc + vless/vmess/trojan）；hysteria2 / REALITY / 裸 TCP / 无加密 / Shadowsocks 不带 |
 | **显示名** | `<旗帜> <服务器前缀>-<节点名>`<br>如 `🇺🇸 X-vless01-TLS`、`🇭🇰 HK1-trojan02-REALITY` | 分享链接的 `#` 片段 → 客户端列表里用户看到的名字 |
 
 对齐 `sing-box-core` 的做法（`sb_server_name` / `sb_flag_emoji`）：

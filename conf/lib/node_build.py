@@ -888,7 +888,34 @@ def _settings(protocol, opts):
         # 不是 protocol="hysteria2"。写成 "hysteria2" 内核报
         # unknown config id: hysteria2 —— 它根本不认识这个名字。
         # 凭据字段也是 clients[].auth, 不是 clients[].password。
-        return {"version": 2, "clients": [{"auth": opts["password"]}]}
+        out = {"version": 2, "clients": [{"auth": opts["password"]}]}
+        # 伪装 (非代理请求的响应)。内核 infra/conf/transport_method.go 的
+        # Masquerade 支持 type = ""(404) / 404 / string / file / proxy：
+        #   string → content；file → dir；proxy → url。
+        # 旧脚本与之前的面板都没有这一项, 所以默认不写 (内核按 404 处理);
+        # 用户显式选了才落盘。类型/值不配对时生成器直接报错, 不写一个会被
+        # 内核忽略或拒收的半截配置。
+        _mt = str(opts.get("masquerade_type") or "").strip().lower()
+        _mv = str(opts.get("masquerade_value") or "").strip()
+        if _mt:
+            if _mt not in ("404", "string", "file", "proxy"):
+                raise ValueError(f"不支持的 masquerade type: {_mt}")
+            if _mt == "404":
+                if _mv:
+                    raise ValueError("masquerade_type=404 不接受 masquerade_value")
+                out["masquerade"] = {"type": "404"}
+            else:
+                if not _mv:
+                    raise ValueError(f"masquerade_type={_mt} 需要 masquerade_value")
+                mq = {"type": _mt}
+                if _mt == "string":
+                    mq["content"] = _mv
+                elif _mt == "file":
+                    mq["dir"] = _mv
+                else:
+                    mq["url"] = _mv
+                out["masquerade"] = mq
+        return out
 
     if protocol in ("socks", "http"):
         # ★ `auth:"password"` 只把 AuthType 设成 PASSWORD, 真正可用的凭据来自

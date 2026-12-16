@@ -489,6 +489,9 @@ MK_ARG_DOMAIN=""; MK_ARG_CERT=""; MK_ARG_KEY=""; MK_ARG_TAG=""
 MK_ARG_DEST=""; MK_ARG_XHTTP_MODE=""; MK_ARG_ECH=""
 MK_ARG_UUID=""; MK_ARG_PASSWORD=""; MK_ARG_METHOD=""; MK_ARG_USER=""
 MK_ARG_RKEY=""; MK_ARG_RPUB=""; MK_ARG_NOAUTH=0
+MK_ARG_FINGERPRINT=""; MK_ARG_UP_MBPS=""; MK_ARG_DOWN_MBPS=""
+MK_ARG_OBFS=""; MK_ARG_OBFS_PW=""; MK_ARG_MPORT=""
+MK_ARG_MASQ_TYPE=""; MK_ARG_MASQ_VALUE=""
 MK_ERR_MSG=""
 
 # 结果 (成功时由 mk_run 末尾填, --json 前端读)
@@ -533,7 +536,25 @@ mk_arg_usage() {
                     只在确实要本机/内网用时给; 公网档会得到 warnings 而不是拒绝。
   --domain <D>      TLS 档的域名; 没给证书就按这个域名自签
   --cert <F> / --key <F>  真证书 (可选)。缺证书/缺私钥 → 自签 (x_cert_selfgen)
-  --tag <T>         节点 tag (默认 x-<协议><两位编号>-<安全>[-CDN]); 已存在 → 退出码 4
+  --tag <T>         节点 tag (默认 x-<协议><两位编号>-<安全>[-CDN]; 只有真能走
+                    Cloudflare 橙云的 TLS+HTTP 传输才带 -CDN); 已存在 → 退出码 4
+  --fingerprint <fp>  客户端 uTLS 指纹 (chrome/firefox/edge/safari/360/qq/
+                    ios/android/random/randomized), 仅 vless/vmess/trojan 的
+                    TLS/REALITY 有意义; 默认 chrome。hysteria2 不支持 (它的
+                    fingerprint 在 Mihomo 里是证书 pin, 不是客户端指纹)
+  --upmbps <N> / --downmbps <N>
+                    仅 hysteria2: 逐节点 Brutal 上行/下行带宽 (Mbps, 1-100000)。
+                    写进 share_meta 的 upmbps/downmbps, 优先于全局
+                    .hy2-bandwidth; 留空 = 跟随全局 / 默认 60·200
+  --obfs none|salamander / --obfs-password <pw>
+                    仅 hysteria2: finalmask.udp 的 salamander 混淆。开启必须
+                    同时给密码 (两者成对); 不用混淆就都不要给。
+  --mport <start-end> / --hop <start-end>
+                    仅 hysteria2: UDP 端口跳跃范围 (1024-65535)。服务端会加
+                    iptables REDIRECT 规则；iptables 不可用/无权限会明确失败。
+  --masquerade-type 404|string|file|proxy / --masquerade-value <v>
+                    仅 hysteria2: 伪装 (非代理请求的响应)。string=content,
+                    file=dir, proxy=url; 404 = 默认空响应。
   --dest <D>        REALITY 伪装目标 (sniff: 不给则取 --domain / dest_server / domains.sh)
   --xhttp-mode      stream-up|packet-up|stream-one|auto (默认 reality→stream-up, 其余 auto)
   --ech on|off      ECH, 默认 off (预置自带 ech 时强制 on)
@@ -613,6 +634,30 @@ mk_parse_args() {
             --user|--username)
                 _ni_need_value "$1" "$#" "${2:-}" || return 2
                 MK_ARG_USER="$2"; shift ;;
+            --fingerprint)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_FINGERPRINT="$2"; shift ;;
+            --upmbps|--up)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_UP_MBPS="$2"; shift ;;
+            --downmbps|--down)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_DOWN_MBPS="$2"; shift ;;
+            --obfs)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_OBFS="$2"; shift ;;
+            --obfs-password|--obfs-pw)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_OBFS_PW="$2"; shift ;;
+            --mport|--hop)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_MPORT="$2"; shift ;;
+            --masquerade-type|--masq-type)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_MASQ_TYPE="$2"; shift ;;
+            --masquerade-value|--masq-value)
+                _ni_need_value "$1" "$#" "${2:-}" || return 2
+                MK_ARG_MASQ_VALUE="$2"; shift ;;
             *)
                 _e "  未知参数: $1"
                 _o "    见 conf/mknode.sh --help"
@@ -699,6 +744,15 @@ mk_parse_args() {
         *) _e "  --ech 取值非法: $MK_ARG_ECH (on|off)"
            MK_ERR_MSG="--ech 只能是 on 或 off"; return 2 ;;
     esac
+
+    for _mk_bw in "${MK_ARG_UP_MBPS:-}" "${MK_ARG_DOWN_MBPS:-}"; do
+        [[ -z "$_mk_bw" ]] && continue
+        if [[ ! "$_mk_bw" =~ ^[0-9]+$ ]] || (( 10#$_mk_bw < 1 || 10#$_mk_bw > 100000 )); then
+            _e "  --upmbps/--downmbps 必须是 1-100000 的整数 (Mbps): $_mk_bw"
+            MK_ERR_MSG="--upmbps/--downmbps 必须是 1-100000 的整数: $_mk_bw"
+            return 2
+        fi
+    done
     return 0
 }
 
@@ -1266,6 +1320,192 @@ mk_run() {
     cred=$(mk_ask_credential "$proto"); _prc=$?
     (( _prc == 0 )) || { mk_err_sync "$_prc"; return "$_prc"; }
 
+    # ---- 交互: 客户端指纹 / Hysteria2 专用字段 ----
+    # ★ 非交互走上面 argv; 交互模式下每一项都可以**直接回车跳过** (用默认/
+    #   跟随全局), 不强制用户重填。默认值写在提示里, 用户看得见。
+    if (( ! MK_NI )); then
+        if [[ "$proto" =~ ^(vless|vmess|trojan)$ && ( "$sec" == "tls" || "$sec" == "reality" ) ]]; then
+            local _fp_in=""
+            while :; do
+                printf '  客户端 uTLS 指纹（ClientHello 伪装，仅 TLS/REALITY 有意义）\n' >&2
+                printf '    %s\n' "${X_UTLS_FINGERPRINTS[*]}" >&2
+                read -rp "  选择指纹 [回车=默认 chrome]: " _fp_in || _fp_in=""
+                _fp_in="${_fp_in// /}"
+                [[ -z "$_fp_in" ]] && break
+                case " ${X_UTLS_FINGERPRINTS[*]} " in
+                    *" $_fp_in "*) MK_ARG_FINGERPRINT="$_fp_in"; break ;;
+                    *) _e "  不支持的指纹: $_fp_in" ;;
+                esac
+            done
+        fi
+        if [[ "$proto" == "hysteria2" ]]; then
+            local _in_up="" _in_dn="" _in_ob="" _in_obp="" _in_hop="" _in_mt="" _in_mv=""
+            while :; do
+                read -rp "  上行带宽 Mbps [回车=跟随全局/默认 60]: " _in_up || _in_up=""
+                [[ -z "$_in_up" ]] && break
+                if [[ "$_in_up" =~ ^[0-9]+$ ]] && (( 10#$_in_up >= 1 && 10#$_in_up <= 100000 )); then
+                    MK_ARG_UP_MBPS="$_in_up"; break
+                fi
+                _e "  上行带宽必须是 1-100000 的整数"
+            done
+            while :; do
+                read -rp "  下行带宽 Mbps [回车=跟随全局/默认 200]: " _in_dn || _in_dn=""
+                [[ -z "$_in_dn" ]] && break
+                if [[ "$_in_dn" =~ ^[0-9]+$ ]] && (( 10#$_in_dn >= 1 && 10#$_in_dn <= 100000 )); then
+                    MK_ARG_DOWN_MBPS="$_in_dn"; break
+                fi
+                _e "  下行带宽必须是 1-100000 的整数"
+            done
+            read -rp "  开启 salamander 混淆? [y/N]: " _in_ob || _in_ob=""
+            case "${_in_ob,,}" in
+                y|yes)
+                    MK_ARG_OBFS="salamander"
+                    read -rp "  混淆密码 [回车=自动生成]: " _in_obp || _in_obp=""
+                    if [[ -z "$_in_obp" ]]; then
+                        _in_obp=$(head -c 18 /dev/urandom | base64 | tr -d '/+=' | head -c 20)
+                    fi
+                    MK_ARG_OBFS_PW="$_in_obp"
+                    _g "  混淆密码: $MK_ARG_OBFS_PW"
+                    ;;
+                *) MK_ARG_OBFS="none" ;;
+            esac
+            while :; do
+                read -rp "  UDP 端口跳跃范围（如 30000-31000）[回车=不开]: " _in_hop || _in_hop=""
+                [[ -z "$_in_hop" ]] && break
+                if [[ "$_in_hop" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+                    local _ha="${BASH_REMATCH[1]}" _hb="${BASH_REMATCH[2]}"
+                    if (( 10#_ha >= 1024 && 10#_hb <= 65535 && 10#_ha <= 10#_hb )); then
+                        MK_ARG_MPORT="$_in_hop"; break
+                    fi
+                fi
+                _e "  范围要写成 起始-结束（1024-65535），例如 30000-31000"
+            done
+            printf '  伪装（非代理请求返回什么）: 404 / string / file / proxy\n' >&2
+            read -rp "  伪装类型 [回车=404]: " _in_mt || _in_mt=""
+            case "${_in_mt,,}" in
+                ""|404) MK_ARG_MASQ_TYPE="404" ;;
+                string|file|proxy)
+                    MK_ARG_MASQ_TYPE="${_in_mt,,}"
+                    read -rp "  伪装内容/目录/URL: " _in_mv || _in_mv=""
+                    MK_ARG_MASQ_VALUE="$_in_mv"
+                    ;;
+                *) _e "  不支持的伪装类型: $_in_mt"; return 2 ;;
+            esac
+        fi
+    fi
+
+    # ---- 客户端指纹 / Hysteria2 专用字段: 适用性校验 ----
+    # ★ 只在**对应协议/安全层**上生效。用户给了却不适用时直接拒绝,
+    #   不能悄悄丢掉 —— 否则回执看着有值、客户端配置里却没有。
+    if [[ -n "${MK_ARG_FINGERPRINT:-}" ]]; then
+        local _fpok="" _f
+        for _f in "${X_UTLS_FINGERPRINTS[@]}"; do
+            [[ "$_f" == "$MK_ARG_FINGERPRINT" ]] && { _fpok=1; break; }
+        done
+        if [[ -z "$_fpok" ]]; then
+            _e "  --fingerprint 不支持: $MK_ARG_FINGERPRINT"
+            _o "    可用: ${X_UTLS_FINGERPRINTS[*]}"
+            MK_ERR_MSG="--fingerprint 不支持: $MK_ARG_FINGERPRINT (可用: ${X_UTLS_FINGERPRINTS[*]})"
+            return 2
+        fi
+        case "$proto" in vless|vmess|trojan) ;; *)
+            _e "  $proto 不支持客户端 uTLS 指纹 (--fingerprint)"
+            _o "    只有 vless/vmess/trojan 的 TLS 或 REALITY 节点有 ClientHello 伪装"
+            MK_ERR_MSG="$proto 不支持 --fingerprint (只有 vless/vmess/trojan 的 TLS/REALITY)"
+            return 2 ;;
+        esac
+        if [[ "$sec" != "tls" && "$sec" != "reality" ]]; then
+            _e "  预置安全层是 $sec, 客户端指纹只在 TLS / REALITY 上生效"
+            MK_ERR_MSG="--fingerprint 需要 TLS/REALITY 预置 (当前 $sec)"
+            return 2
+        fi
+        _g "  客户端 uTLS 指纹: $MK_ARG_FINGERPRINT"
+    fi
+
+    if [[ -n "${MK_ARG_UP_MBPS:-}" || -n "${MK_ARG_DOWN_MBPS:-}" || \
+          -n "${MK_ARG_OBFS:-}" || -n "${MK_ARG_OBFS_PW:-}" || \
+          -n "${MK_ARG_MPORT:-}" || -n "${MK_ARG_MASQ_TYPE:-}" || -n "${MK_ARG_MASQ_VALUE:-}" ]]; then
+        if [[ "$proto" != "hysteria2" ]]; then
+            _e "  带宽/混淆/端口跳跃/伪装 只对 hysteria2 有意义 (当前协议: $proto)"
+            MK_ERR_MSG="hysteria2 专用字段 (upmbps/downmbps/obfs/mport/masquerade) 不能用于 $proto"
+            return 2
+        fi
+    fi
+
+    if [[ -n "${MK_ARG_UP_MBPS:-}" ]]; then
+        if [[ ! "$MK_ARG_UP_MBPS" =~ ^[0-9]+$ ]] || (( 10#$MK_ARG_UP_MBPS < 1 || 10#$MK_ARG_UP_MBPS > 100000 )); then
+            _e "  --upmbps 必须是 1-100000 的整数: $MK_ARG_UP_MBPS"
+            MK_ERR_MSG="--upmbps 必须是 1-100000 的整数: $MK_ARG_UP_MBPS"; return 2
+        fi
+        _g "  Hysteria2 上行带宽: ${MK_ARG_UP_MBPS} Mbps"
+    fi
+    if [[ -n "${MK_ARG_DOWN_MBPS:-}" ]]; then
+        if [[ ! "$MK_ARG_DOWN_MBPS" =~ ^[0-9]+$ ]] || (( 10#$MK_ARG_DOWN_MBPS < 1 || 10#$MK_ARG_DOWN_MBPS > 100000 )); then
+            _e "  --downmbps 必须是 1-100000 的整数: $MK_ARG_DOWN_MBPS"
+            MK_ERR_MSG="--downmbps 必须是 1-100000 的整数: $MK_ARG_DOWN_MBPS"; return 2
+        fi
+        _g "  Hysteria2 下行带宽: ${MK_ARG_DOWN_MBPS} Mbps"
+    fi
+
+    MK_ARG_OBFS="${MK_ARG_OBFS,,}"
+    if [[ -n "${MK_ARG_OBFS:-}" ]]; then
+        case "$MK_ARG_OBFS" in
+            none)
+                if [[ -n "${MK_ARG_OBFS_PW:-}" ]]; then
+                    _e "  给了 --obfs-password 但 --obfs none —— 两者矛盾"
+                    MK_ERR_MSG="--obfs none 与 --obfs-password 不能同时给"; return 2
+                fi ;;
+            salamander)
+                if [[ -z "${MK_ARG_OBFS_PW:-}" ]]; then
+                    _e "  --obfs salamander 必须同时给 --obfs-password"
+                    MK_ERR_MSG="--obfs salamander 缺 --obfs-password"; return 2
+                fi
+                _g "  Hysteria2 混淆: salamander (finalmask.udp)" ;;
+            *)
+                _e "  --obfs 只支持 none / salamander: $MK_ARG_OBFS"
+                _o "    (Xray 26.x 的 finalmask.udp.salamander; 旧的 settings.obfs 会被忽略)"
+                MK_ERR_MSG="--obfs 只支持 none / salamander: $MK_ARG_OBFS"; return 2 ;;
+        esac
+    elif [[ -n "${MK_ARG_OBFS_PW:-}" ]]; then
+        _e "  给了 --obfs-password 但没开 --obfs salamander"
+        MK_ERR_MSG="--obfs-password 需要 --obfs salamander"; return 2
+    fi
+
+    if [[ -n "${MK_ARG_MPORT:-}" ]]; then
+        if [[ ! "$MK_ARG_MPORT" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            _e "  --mport 必须是 起始-结束, 例如 30000-31000: $MK_ARG_MPORT"
+            MK_ERR_MSG="--mport 必须是 起始-结束: $MK_ARG_MPORT"; return 2
+        fi
+        local _mp_a="${BASH_REMATCH[1]}" _mp_b="${BASH_REMATCH[2]}"
+        if (( 10#_mp_a < 1024 || 10#_mp_b > 65535 || 10#_mp_a > 10#_mp_b )); then
+            _e "  --mport 范围不合法: $MK_ARG_MPORT (1024 ≤ 起始 ≤ 结束 ≤ 65535)"
+            MK_ERR_MSG="--mport 范围不合法: $MK_ARG_MPORT"; return 2
+        fi
+        if [[ -n "${port:-}" && "$port" =~ ^[0-9]+$ ]] && \
+           (( port >= 10#_mp_a && port <= 10#_mp_b )); then
+            _e "  --mport 范围 $MK_ARG_MPORT 包含节点自身端口 $port (REDIRECT 回自身会空转)"
+            MK_ERR_MSG="--mport 包含节点自身端口 $port"; return 2
+        fi
+    fi
+
+    MK_ARG_MASQ_TYPE="${MK_ARG_MASQ_TYPE,,}"
+    case "${MK_ARG_MASQ_TYPE:-}" in
+        ""|404) ;;
+        string|file|proxy) ;;
+        *)
+            _e "  --masquerade-type 只支持 404 / string / file / proxy: $MK_ARG_MASQ_TYPE"
+            MK_ERR_MSG="--masquerade-type 只支持 404 / string / file / proxy"; return 2 ;;
+    esac
+    if [[ -n "${MK_ARG_MASQ_VALUE:-}" && ( -z "${MK_ARG_MASQ_TYPE:-}" || "$MK_ARG_MASQ_TYPE" == "404" ) ]]; then
+        _e "  给了 --masquerade-value 但类型是 404 —— 值不会被用到"
+        MK_ERR_MSG="--masquerade-value 需要 --masquerade-type string|file|proxy"; return 2
+    fi
+    if [[ "${MK_ARG_MASQ_TYPE:-}" == "string" || "${MK_ARG_MASQ_TYPE:-}" == "file" || "${MK_ARG_MASQ_TYPE:-}" == "proxy" ]] \
+       && [[ -z "${MK_ARG_MASQ_VALUE:-}" ]]; then
+        _e "  --masquerade-type $MK_ARG_MASQ_TYPE 需要 --masquerade-value"
+        MK_ERR_MSG="--masquerade-type $MK_ARG_MASQ_TYPE 缺 --masquerade-value"; return 2
+    fi
+
     # ---- XHTTP 的上下行模式 (mode) ----
     #
     # ★ 这是 XHTTP 最容易被误解的一个旋钮, 所以必须让用户看见:
@@ -1382,6 +1622,8 @@ mk_run() {
     #   认不出谁是谁; 三个内核共用一个服务器时也看不出节点归属。
     #
     #   新约定: x-<协议><两位编号>-<安全>[-CDN]  (x 前缀表明是 Xray 建的)
+    #   -CDN 只加在 x_cdn_capable() 为真的节点上 (TLS + xhttp/ws/httpupgrade/grpc);
+    #   hysteria2 / REALITY / 裸 TCP / 无加密 / Shadowsocks 一律不加。
     #
     # 非交互: --tag 直接落 opts["tag"] (语法/前缀/重复在 mk_ni_validate 与
     # mk_parse_args 里已经验过, 这里只负责赋值)。
@@ -1391,7 +1633,7 @@ mk_run() {
         _g "  节点 tag (--tag): $tag"
     else
         local _n; _n=$(x_next_index "$proto" "$CONF_DIR" 2>/dev/null || echo 1)
-        tag=$(x_node_tag "$proto" "$_n" "$sec" "$([[ "$tier" == *cdn* ]] && echo cdn)")
+        tag=$(x_node_tag "$proto" "$_n" "$sec" "$([[ "$tier" == *cdn* ]] && echo cdn)" "$tr")
     fi
     # 域名与证书 —— 证书方案是一等公民 (照 sing-box-core 的 sb_ask_cert 形状)
     #
@@ -1616,6 +1858,11 @@ mk_run() {
                 MK_MLDSA_SEED="$mldsa_seed" MK_MLDSA_VERIFY="$mldsa_verify" \
                 MK_XHTTP_MODE="$xhttp_mode" MK_ECH="$mk_ech" \
                 MK_DEST="${MK_DEST:-}" MK_SERVER_ADDR="${MK_SERVER_ADDR:-}" \
+                MK_FINGERPRINT="${MK_ARG_FINGERPRINT:-}" \
+                MK_UP_MBPS="${MK_ARG_UP_MBPS:-}" MK_DOWN_MBPS="${MK_ARG_DOWN_MBPS:-}" \
+                MK_OBFS="${MK_ARG_OBFS:-}" MK_OBFS_PW="${MK_ARG_OBFS_PW:-}" \
+                MK_MPORT="${MK_ARG_MPORT:-}" \
+                MK_MASQ_TYPE="${MK_ARG_MASQ_TYPE:-}" MK_MASQ_VALUE="${MK_ARG_MASQ_VALUE:-}" \
                 python3 - <<'PY'
 import json, os, sys
 proto = os.environ["MK_PROTOCOL"]; cred = os.environ.get("MK_CRED", "")
@@ -1724,6 +1971,35 @@ if _dst:
 _sa = os.environ.get("MK_SERVER_ADDR", "").strip()
 if _sa:
     opts["server_addr"] = _sa
+# 客户端 uTLS 指纹 (仅 TLS/REALITY 的 vless/vmess/trojan; 上面已校验适用性)
+_fp = os.environ.get("MK_FINGERPRINT", "").strip()
+if _fp:
+    opts["fingerprint"] = _fp
+# 逐节点 Hysteria2 带宽 (Mbps) —— 写进分享元数据, 客户端 YAML 优先用它
+for _k, _e in (("upmbps", "MK_UP_MBPS"), ("downmbps", "MK_DOWN_MBPS")):
+    _v = os.environ.get(_e, "").strip()
+    if _v:
+        try:
+            opts[_k] = int(_v)
+        except ValueError:
+            sys.stderr.write("%s 不是整数: %s\n" % (_k, _v))
+            raise SystemExit(1)
+# Hysteria2 混淆 (finalmask.udp.salamander) / 端口跳跃 / 伪装
+_obfs = os.environ.get("MK_OBFS", "").strip().lower()
+if _obfs == "salamander":
+    _pw = os.environ.get("MK_OBFS_PW", "").strip()
+    if _pw:
+        opts["hy2_obfs"] = "salamander"
+        opts["hy2_obfs_password"] = _pw
+_mport = os.environ.get("MK_MPORT", "").strip()
+if _mport:
+    opts["mport"] = _mport
+_mt = os.environ.get("MK_MASQ_TYPE", "").strip().lower()
+_mv = os.environ.get("MK_MASQ_VALUE", "").strip()
+if _mt:
+    opts["masquerade_type"] = _mt
+    if _mt in ("string", "file", "proxy"):
+        opts["masquerade_value"] = _mv
 print(json.dumps(opts, ensure_ascii=False))
 PY
     ) || { _e "  组装规格失败"; return 1; }

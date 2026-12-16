@@ -829,11 +829,13 @@ EOF
     #     research/known-issues/x-deployment-investigation.md Q4)。
     #   SB 自己的解析器也拒收 `obfs=none` (outbound_uri.py: 不支持的 obfs: 'none')。
     #   Hysteria2 的语义是"没有 obfs 就不写这个参数", 所以这里的正确写法就是
-    #   **不写** —— 本内核也确实不支持 obfs (见下)。
+    #   **不写** —— 这条 legacy 脚本也没有接混淆。
     #
-    # ★ 本内核的 hysteria 入站**不支持混淆**: settings 里写 obfs 会被静默忽略
-    #   (配置能过 -test, 但开了 salamander 的官方客户端连不上, 不开的能连上;
-    #   实测见同一份文档)。所以这里也从来没有别的 obfs 值可写。
+    # ★ 注意区分两种"obfs":
+    #   · 旧字段 `settings.obfs` 会被 Xray **静默忽略** (上面说的就是它);
+    #   · 新体系 `streamSettings.finalmask.udp = [{type:"salamander",...}]`
+    #     是 Xray 26.x 真正支持的混淆 (node_build.py 已接, mknode/Web 可选)。
+    #   本 legacy 脚本不提供混淆开关, 需要混淆请走 mknode / PCC 创建节点。
     local link mport=""
     [[ -n "$HOP_RANGE" ]] && mport="mport=$HOP_RANGE&"
     # 带宽只在这里取一次: 链接 / Xray 客户端 JSON / mihomo YAML 三处共用同一个数

@@ -218,6 +218,10 @@ def extract(inbound, source_file, frag=None):
         # 直连 ECH 的服务端密钥 (有它 = 本节点自己终结 TLS 且开了 ECH)
         "ech_server_keys": ech_keys,
         "alpn": ",".join(tls.get("alpn") or []) or None,
+        # Hysteria2 salamander 混淆在 streamSettings.finalmask.udp (全小写)。
+        # 分享链接必须带上 obfs/obfs-password, 否则客户端与服务端一端开一端
+        # 不开 → 握手直接失败; 以前 extract 不抽它, 链接/订阅会静默丢混淆。
+        "hy2_obfs_password": "",
         # ---- 证书 ----
         "cert_files": [
             c.get("certificateFile")
@@ -225,6 +229,13 @@ def extract(inbound, source_file, frag=None):
             if isinstance(c, dict) and c.get("certificateFile")
         ],
     }
+
+    _fm = ss.get("finalmask") or {}
+    for _m in (_fm.get("udp") or []):
+        if str(_m.get("type") or "").lower() == "salamander":
+            node["hy2_obfs_password"] = (
+                (_m.get("settings") or {}).get("password") or "")
+            break
 
     sni = node["server_names"]
     if sni:
@@ -358,8 +369,9 @@ DEFAULT_FRONT_PORT = 443        # nginx 前端默认端口 (与 deploy.py 的 pu
 #   同一件事, 而下一个建节点的人只会看脚本那半边:
 #     显式设置 = ${XRAY_BASE}/.hy2-bandwidth, 两列空白分隔的 Mbps 文本
 #                (与 mihomo 侧 src/lib/env.sh 的同名文件同一格式)
-#     优先级   = .hy2-bandwidth → share_meta 的 upmbps/downmbps (逐节点记录;
-#                生产上目前为空, 保留为兼容入口) → 默认
+#     优先级   = share_meta 的 upmbps/downmbps (逐节点) → .hy2-bandwidth
+#                (全局) → 默认。逐节点优先是 2026-12-16 用户要求:
+#                Web/终端表单填了 45/200 就不能被全局文件静默盖掉。
 #     默认     = 上行 60 / 下行 200 (用户偏好: 上行 60, 下行 150~200 取 200)
 #   逐字段校验: 两列里写坏一个, 另一个仍然生效。
 #   旧的 `up=50&down=200` 两头都不对: 默认不是 60/200, 而且硬编码意味着
@@ -386,6 +398,38 @@ def hy2_bandwidth():
         return None, None
     up = int(parts[0]) if parts and parts[0].isdigit() else None
     down = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+    return up, down
+
+
+def hy2_client_bandwidth(meta=None):
+    """Hysteria2 客户端带宽 → (up, down)。
+
+    优先级: share_meta.upmbps/downmbps (逐节点, 表单填的) → 全局
+    ${XRAY_BASE}/.hy2-bandwidth → 默认 60/200。逐字段独立回退:
+    只填上行时, 下行仍按全局/默认走, 不会因为一个字段把另一个清零。
+    """
+    meta = meta or {}
+
+    def _pick(*keys):
+        for k in keys:
+            v = meta.get(k)
+            if v is None:
+                continue
+            try:
+                n = int(str(v).strip())
+            except (TypeError, ValueError):
+                continue
+            if n > 0:
+                return n
+        return None
+
+    g_up, g_down = hy2_bandwidth()
+    up = _pick("upmbps", "up")
+    if up is None:
+        up = g_up if (g_up is not None and g_up > 0) else DEFAULT_HY2_UP
+    down = _pick("downmbps", "down")
+    if down is None:
+        down = g_down if (g_down is not None and g_down > 0) else DEFAULT_HY2_DOWN
     return up, down
 
 
@@ -1085,16 +1129,19 @@ def build_share_link(n, meta=None, notes=None):
         # hy2 走 QUIC, ALPN 必须是 h3 (节点自己的 tlsSettings.alpn 就是 h3);
         # 不写的话客户端可能一个 ALPN 都不带, 服务端直接不应答。
         q["alpn"] = n.get("alpn") or meta.get("alpn") or DEFAULT_HY2_ALPN
-        # 显式设置 (.hy2-bandwidth) 优先; 没有才看逐节点记录, 最后才是默认
-        bw_up, bw_down = hy2_bandwidth()
-        up = (bw_up if bw_up is not None
-              else (meta.get("upmbps") or meta.get("up") or DEFAULT_HY2_UP))
-        down = (bw_down if bw_down is not None
-                else (meta.get("downmbps") or meta.get("down") or DEFAULT_HY2_DOWN))
+        # 逐节点 (share_meta) 优先 → 全局 .hy2-bandwidth → 默认 60/200
+        up, down = hy2_client_bandwidth(meta)
         q["up"] = up
         q["down"] = down
         q["upmbps"] = up
         q["downmbps"] = down
+        # 混淆参数必须成对出现 (只写 obfs 会让 mihomo 整批报 missing obfs
+        # password; 只写 password 会被静默忽略)。来源: 片段 finalmask / meta。
+        _obfs_pw = (n.get("hy2_obfs_password")
+                    or meta.get("obfs_password") or "").strip()
+        if _obfs_pw:
+            q["obfs"] = "salamander"
+            q["obfs-password"] = _obfs_pw
         if meta.get("mport"):
             q["mport"] = meta["mport"]
         qs = "&".join(f"{k}={_qval(v)}" for k, v in q.items() if v)

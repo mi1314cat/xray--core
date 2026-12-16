@@ -248,6 +248,51 @@ def plan(protocol, transport, security, opts=None, tier=None):
             "  (菜单 13 / 协议脚本走同一条链, 已经会自己探测本机地址。)"
         )
 
+    # ---- Hysteria2 专用字段的规划期校验 (第二道闸; 第一道在 mknode) ----
+    # 这些字段用户给了就不能悄悄丢: 组合不成立时在落盘前就报出来。
+    _hp = (protocol or "").lower()
+    _obfs = str(opts.get("hy2_obfs") or "").strip().lower()
+    _obfs_pw = str(opts.get("hy2_obfs_password") or "").strip()
+    if _obfs or _obfs_pw:
+        if _hp not in ("hysteria2", "hysteria"):
+            errors.append("混淆 (obfs) 只对 hysteria2 有意义")
+        elif _obfs and _obfs not in ("none", "salamander"):
+            errors.append(f"不支持的 hysteria2 混淆类型: {_obfs} (只支持 salamander)")
+        elif not _obfs and _obfs_pw:
+            errors.append("给了 hysteria2 混淆密码但没声明 obfs=salamander")
+        elif _obfs == "salamander" and not _obfs_pw:
+            errors.append("hysteria2 混淆 salamander 需要密码 (obfs-password)")
+        elif _obfs == "none" and _obfs_pw:
+            errors.append("obfs=none 时不能同时给 obfs-password")
+
+    _mport = str(opts.get("mport") or "").strip()
+    if _mport:
+        if _hp not in ("hysteria2", "hysteria"):
+            errors.append("端口跳跃 (mport) 只对 hysteria2 有意义")
+        else:
+            try:
+                _a, _b = _mport.split("-")
+                _a, _b = int(_a), int(_b)
+            except Exception:                                   # noqa: BLE001
+                errors.append(f"mport 必须写成 起始-结束: {_mport}")
+            else:
+                if not (1024 <= _a <= _b <= 65535):
+                    errors.append(f"mport 范围不合法: {_mport} (1024 ≤ 起始 ≤ 结束 ≤ 65535)")
+                elif port is not None and _a <= int(port) <= _b:
+                    errors.append(f"mport 范围 {_mport} 包含节点自身端口 {port}")
+
+    _mt = str(opts.get("masquerade_type") or "").strip().lower()
+    _mv = str(opts.get("masquerade_value") or "").strip()
+    if _mt or _mv:
+        if _hp not in ("hysteria2", "hysteria"):
+            errors.append("masquerade 只对 hysteria2 有意义")
+        elif _mt not in ("", "404", "string", "file", "proxy"):
+            errors.append(f"不支持的 masquerade type: {_mt}")
+        elif _mt in ("string", "file", "proxy") and not _mv:
+            errors.append(f"masquerade type={_mt} 需要 masquerade value")
+        elif _mt in ("", "404") and _mv:
+            errors.append("masquerade type=404 不接受 value")
+
     if errors:
         return {"fragment": None, "meta": None, "nginx": None, "errors": errors}
 
@@ -408,6 +453,13 @@ def plan(protocol, transport, security, opts=None, tier=None):
             meta["uplink_path"] = nopts.get("path") or ""
     elif (opts.get("dl_security") or "").strip().lower() == "reality":
         meta["fingerprint"] = opts.get("fingerprint", "chrome")
+    # ★ 普通 TLS 也要把客户端 uTLS 指纹落进元数据 (默认 chrome)。不落的话
+    #   分享链接 (vless 的 fp=) 会默认 chrome, 而 mihomo YAML 里没有
+    #   client-fingerprint —— 两条产物描述的客户端不是同一个。
+    #   只对 vless/vmess/trojan: hysteria2 的 Mihomo 没有 client-fingerprint
+    #   (它的 fingerprint 是证书 pin), shadowsocks 没有 TLS/uTLS 层。
+    elif security == "tls" and protocol in ("vless", "vmess", "trojan"):
+        meta["fingerprint"] = opts.get("fingerprint") or "chrome"
     # ★ 客户端产物里这一项必须是**客户端**的 encryption, 不是服务端的 decryption。
     #
     #   实测 (2026-10-16): 这两个串长得像、作用相反 ——
@@ -545,6 +597,29 @@ def plan(protocol, transport, security, opts=None, tier=None):
         meta["pinned_cert_sha256"] = opts["cert_pin"]
     if opts.get("self_signed"):
         meta["self_signed"] = True
+    # Hysteria2 端口跳跃: 范围进 share_meta (分享链接 mport=、M YAML ports:),
+    # 真正的 UDP REDIRECT 规则在 _write_plan 里加 (iptables)。
+    _mport_meta = str(opts.get("mport") or "").strip()
+    if _mport_meta:
+        meta["mport"] = _mport_meta
+    # 逐节点 Hysteria2 带宽 (Mbps)。只在调用方显式给值时写 —— 留空表示
+    # 跟随全局 .hy2-bandwidth / 默认 60·200, 不能把默认值写死进 meta,
+    # 否则全局覆盖文件永远轮不到。nodes.hy2_client_bandwidth() 与
+    # to_mihomo 都以 meta 优先, 再读全局文件。
+    if protocol in ("hysteria2", "hysteria"):
+        for _k, _env in (("upmbps", "MK_UP_MBPS"), ("downmbps", "MK_DOWN_MBPS")):
+            _v = opts.get(_k)
+            if _v in (None, ""):
+                continue
+            try:
+                _n = int(str(_v).strip())
+            except (TypeError, ValueError):
+                print(f"[警告] {_k}={_v!r} 不是整数, 已忽略", file=sys.stderr)
+                continue
+            if _n > 0:
+                meta[_k] = _n
+            else:
+                print(f"[警告] {_k}={_n} 必须大于 0, 已忽略", file=sys.stderr)
     if opts.get("cert_file"):
         meta["cert_file"] = opts["cert_file"]
 
@@ -578,8 +653,11 @@ def plan(protocol, transport, security, opts=None, tier=None):
             "cdn": False,          # nginx 模式已经是"经过 CDN 之后"的形态
         }
 
+    _hop = None
+    if _mport_meta and _hp in ("hysteria2", "hysteria"):
+        _hop = {"port": int(port), "range": _mport_meta}
     return {"fragment": fragment, "meta": meta, "nginx": nginx, "errors": [],
-            "tag": r_tag}
+            "tag": r_tag, "hy2_hop": _hop}
 
 
 def _reality_pubkey_from_private(private_key):
@@ -992,6 +1070,80 @@ def _configure_nginx(r):
     return False, "\n".join(detail)
 
 
+# ---------------------------------------------------------------- Hysteria2 端口跳跃
+#
+# ★ 为什么服务端要用 iptables:
+#   Xray 的 finalmask.udp.udphop 是 **client only**
+#   (transport/internet/finalmask/udphop: WrapPacketConnServer 直接报
+#   "udphop: client only")。服务端只有基端口一个 UDP socket, 因此 highs
+#   端口段必须像 legacy conf/hysteria2.sh 那样用 iptables nat REDIRECT 到
+#   基端口, 客户端 (Mihomo ports / 链接 mport=) 才真的能跳过来。
+#   这不是"配置写得好看": 加不上时只能明确失败, 不能只写 meta 让客户端
+#   去连一堆没人听的端口。
+def _hy2_hop_argv(chain, port, rng, op):
+    return ["iptables", "-t", "nat", op, chain, "-p", "udp",
+            "--dport", str(rng), "-j", "REDIRECT", "--to-ports", str(port)]
+
+
+def _run_iptables(argv):
+    import subprocess
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=20)
+    except FileNotFoundError:
+        return False, "找不到 iptables 可执行文件"
+    except Exception as e:                                      # noqa: BLE001
+        return False, f"调用 iptables 失败: {e}"
+    return p.returncode == 0, (p.stderr or p.stdout or "").strip()
+
+
+def apply_hy2_hop(port, rng):
+    """把 UDP 端口段 REDIRECT 到节点基端口。返回 (ok, reason)。"""
+    try:
+        a, b = str(rng).split("-")
+        a, b = int(a), int(b)
+        port = int(port)
+    except Exception:                                           # noqa: BLE001
+        return False, f"端口跳跃范围/端口不合法: {rng} → {port}"
+    if not (1 <= port <= 65535 and 1024 <= a <= b <= 65535):
+        return False, f"端口跳跃范围/端口不合法: {rng} → {port}"
+
+    added = []
+    for chain in ("PREROUTING", "OUTPUT"):
+        ok, _why = _run_iptables(_hy2_hop_argv(chain, port, rng, "-C"))
+        if ok:
+            continue                      # 已有同样规则: 不重复加
+        ok, why = _run_iptables(_hy2_hop_argv(chain, port, rng, "-A"))
+        if not ok:
+            for c in added:               # 回滚本次已加的, 不碰本来就有的
+                _run_iptables(_hy2_hop_argv(c, port, rng, "-D"))
+            return False, (f"添加 {chain} 端口跳跃规则失败: "
+                           f"{why or 'iptables 拒绝'}")
+        added.append(chain)
+    return True, ""
+
+
+def remove_hy2_hop(port, rng):
+    """删除端口跳跃规则 (删节点时用)。返回 (ok, reason)。"""
+    import shutil
+    if not shutil.which("iptables"):
+        return False, "找不到 iptables 可执行文件"
+    try:
+        port = int(port)
+        a, b = str(rng).split("-")
+        int(a), int(b)
+    except Exception:                                           # noqa: BLE001
+        return False, f"端口跳跃范围/端口不合法: {rng} → {port}"
+    for chain in ("PREROUTING", "OUTPUT"):
+        ok, _why = _run_iptables(_hy2_hop_argv(chain, port, rng, "-C"))
+        if not ok:
+            continue                      # 规则不在, 没什么可删
+        ok, why = _run_iptables(_hy2_hop_argv(chain, port, rng, "-D"))
+        if not ok:
+            return False, (f"删除 {chain} 端口跳跃规则失败: "
+                           f"{why or 'iptables 拒绝'}")
+    return True, ""
+
+
 def _write_plan(r, conf_dir, share_dir):
     """把 plan() 的结果落盘。config_json 路径和 CLI 参数路径共用这一份。
 
@@ -1037,6 +1189,24 @@ def _write_plan(r, conf_dir, share_dir):
         print("       常见原因: REALITY 缺伪装目标 (target) / VLESS 会话加密与回落同开 /"
               " 证书路径不存在", file=sys.stderr)
         return False
+
+    # ---- Hysteria2 端口跳跃: 规则加不上就回滚片段, 不写半截节点 ----
+    _hop = r.get("hy2_hop")
+    if _hop:
+        _hok, _hwhy = apply_hy2_hop(_hop["port"], _hop["range"])
+        if not _hok:
+            try:
+                os.unlink(frag_path)
+            except OSError:
+                pass
+            print("[错误] 端口跳跃规则没加上, 已删除刚写的片段 (未写入元数据):",
+                  file=sys.stderr)
+            print(f"       {_hwhy}", file=sys.stderr)
+            print("       原因: 服务端必须用 iptables 把 UDP 端口段 REDIRECT 到节点端口;"
+                  " 没有 iptables / 权限不足时不能伪造端口跳跃。", file=sys.stderr)
+            return False
+        print(f"已添加 UDP 端口跳跃: {_hop['range']} → {_hop['port']} (iptables)",
+              file=sys.stderr)
 
     share_meta.save(share_dir, tag, r["meta"])
     ib = r["fragment"]["inbounds"][0]

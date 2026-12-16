@@ -2333,7 +2333,7 @@ PY
 # 只读、无副作用、不需要 root、不碰任何服务。
 #
 # ★ 字段的**真源是内核自己**, 这里只做"结构化导出", 不另立第二份:
-#     · 旗标清单  = conf/mknode.sh:479 mk_arg_usage() 里那 19 个 (--help 的原文)
+#     · 旗标清单  = conf/mknode.sh mk_arg_usage() (--help 的原文)
 #     · 预置/枚举 = conf/lib/preset.sh 的 X_PRESETS, 一律用 x_preset_count /
 #                   x_preset_field / _p_tier_of / x_preset_default_list **现算**
 #                   (禁止手抄 30 行 —— 表会随内核升级增删, 抄一份就是等着漂移)
@@ -2431,6 +2431,15 @@ _kctl_preset_cols() { # <spec> <预置序号> -> transport\tsecurity\tenh
   return 1
 }
 
+# 客户端 uTLS 指纹白名单的唯一真源在 conf/lib/naming.sh。schema 现读它,
+# 不在适配层再抄一份; 读不到时才回退到同表的字面量。
+_kctl_utls_table() { # <naming.sh> → "值1 值2 ...<TAB>默认值"
+  local nm="${1:-}"
+  [[ -r "$nm" ]] || return 1
+  bash -c 'source "$1" 2>/dev/null || exit 1
+printf "%s\t%s" "${X_UTLS_FINGERPRINTS[*]:-chrome firefox edge safari 360 qq ios android random randomized}" "${X_DEFAULT_UTLS_FP:-chrome}"' _ "$nm"
+}
+
 cmd_server_node_schema() {
   local proto=""
   while [[ $# -gt 0 ]]; do
@@ -2462,16 +2471,24 @@ cmd_server_node_schema() {
       "协议 $proto 不支持自定义建站（预置表里没有它；可用: $protos）" "$dj" 3
   fi
 
-  local ver data
+  local ver data utls
   ver="$(head -1 "$ROOT/VERSION" 2>/dev/null | tr -d '[:space:]')"
+  utls="$(_kctl_utls_table "$ROOT/conf/lib/naming.sh" 2>/dev/null)" || utls=""
   # 字段表在 python 里拼: bash 拼 JSON 是引号地狱, 而 help 里全是中文标点。
-  data="$(python3 - "$proto" "$ps" "$mk" "${ver:-unknown}" "$spec" <<'PY'
+  data="$(python3 - "$proto" "$ps" "$mk" "${ver:-unknown}" "$spec" "$utls" <<'PY'
 import json, sys
 
 proto, ps_path, mk_path, kern_ver = sys.argv[1:5]
 # 数据走 argv 而不是 stdin: `python3 -` 已经把 stdin 用来读程序本身了，
 # 再在程序里读 sys.stdin 只会拿到 EOF（实测：protocols/presets 静默为空）。
 spec_text = sys.argv[5]
+utls_arg = sys.argv[6] if len(sys.argv) > 6 else ""
+_utls_parts = utls_arg.split("\t")
+utls_values = (_utls_parts[0].split() if _utls_parts and _utls_parts[0].strip()
+               else ["chrome", "firefox", "edge", "safari", "360", "qq",
+                     "ios", "android", "random", "randomized"])
+utls_default = (_utls_parts[1].strip() if len(_utls_parts) > 1
+                and _utls_parts[1].strip() else "chrome")
 
 spec = {}
 rows = []
@@ -2520,6 +2537,10 @@ def ids(pred):
 reality_ids = ids(lambda p: p["security"] == "reality")
 tls_ids = ids(lambda p: p["security"] == "tls")
 xhttp_ids = ids(lambda p: p["transport"] == "xhttp")
+# 客户端 uTLS 指纹只对 vless/vmess/trojan 的 TLS/REALITY 有语义:
+# hysteria2 的 Mihomo fingerprint 是证书 pin, 它没有 client-fingerprint。
+fp_ids = (ids(lambda p: p["security"] in ("tls", "reality"))
+          if proto in ("vless", "vmess", "trojan") else [])
 
 
 def pick(i):
@@ -2638,6 +2659,8 @@ fld("tier", "接入方式", "enum",
 
 fld("tag", "节点名", "text", group="basic",
     help="片段名/文件名。留空 = x-<协议><两位编号>-<安全>[-CDN]。"
+         "-CDN 只加在真能走 Cloudflare 橙云的节点上（TLS + xhttp/ws/httpupgrade/grpc + "
+         "vless/vmess/trojan）；hysteria2 / REALITY / 裸 TCP / 无加密 / Shadowsocks 不加。"
          "已存在 → exit 4；不能以 00- 开头（公共段命名空间，建出来是\"列表里看不见\"的节点）。")
 
 # ---- 域名 / 证书 / REALITY -----------------------------------------------
@@ -2662,6 +2685,59 @@ fld("key", "私钥文件", "path", default="", group="cert", advanced=True, secr
     show_if={"preset": tls_ids},
     help="与 cert 配对的私钥路径。显式给了就必须配对（内核比对公钥；deploy.py 与 "
          "xray run -test 都不查这一对，只有真握手会失败）。委托给内核时留空即可。")
+
+# ---- 客户端 uTLS 指纹 ----------------------------------------------------
+# 与 conf/lib/naming.sh 的 X_UTLS_FINGERPRINTS / conf/share.sh 的同名数组同一张表
+# （值来自 Sing-box 1.14.2 逐值 check 实测）。只在 vless/vmess/trojan 的
+# TLS/REALITY 预置出现；hysteria2 不提供（它的 fingerprint 是证书 pin，
+# Mihomo 的 hysteria2 出站没有 client-fingerprint 字段）。
+if fp_ids:
+    fld("fingerprint", "客户端指纹 (uTLS)", "enum", default=utls_default or "chrome",
+        group="security", show_if={"preset": fp_ids}, values=utls_values,
+        help="客户端 ClientHello 伪装：Mihomo YAML 写 client-fingerprint，"
+             "分享链接写 fp=。只对 vless/vmess/trojan 的 TLS/REALITY 预置有意义。"
+             "hysteria2 的 certificate pin 在 Mihomo 里也叫 fingerprint，但那是"
+             "证书钉扎，不是客户端指纹，本字段不适用于它。")
+
+# ---- 逐节点 Hysteria2 带宽 ----------------------------------------------
+# ★ 留空 = 跟随全局 ${XRAY_BASE}/.hy2-bandwidth，再退到默认 60/200。
+#   把默认值写进 default 的话，PCC 表单会把它当"已填"提交，全局覆盖文件就永远
+#   轮不到 —— 所以 default 必须是空串，只有用户真的填了才写 share_meta。
+if proto == "hysteria2":
+    fld("upmbps", "上行带宽 (Mbps)", "text", default="", group="transport",
+        help="逐节点 Brutal 上行带宽（1-100000 Mbps）。写进 share_meta，客户端 YAML 写 "
+             "up: \"<值> Mbps\"，链接写 up=。留空 = 跟随全局 .hy2-bandwidth（默认 60）。")
+    fld("downmbps", "下行带宽 (Mbps)", "text", default="", group="transport",
+        help="逐节点 Brutal 下行带宽（1-100000 Mbps）。写进 share_meta，客户端 YAML 写 "
+             "down: \"<值> Mbps\"，链接写 down=。留空 = 跟随全局 .hy2-bandwidth（默认 200）。")
+    # 混淆: Xray 26.x 走 streamSettings.finalmask.udp.salamander (不是旧
+    # settings.obfs)。pw 与开关必须成对; 只开不填密码会被内核接受但客户端连不上,
+    # 所以这里标 required_if, mknode 也会再拦一次。
+    fld("obfs", "Hysteria2 混淆", "enum", default="none", group="transport",
+        values=["none", "salamander"],
+        help="本次节点是否启用 salamander 混淆 (finalmask.udp)。"
+             "Mihomo 侧写 obfs: salamander + obfs-password 成对字段。"
+             "Xray 旧字段 settings.obfs 会被静默忽略 —— 这里走的是 finalmask。")
+    fld("obfs_password", "混淆密码", "text", default="", group="transport",
+        secret=True, show_if={"obfs": ["salamander"]},
+        required_if={"obfs": ["salamander"]},
+        help="salamander 密码；开关与密码必须成对。非交互必须显式给；"
+             "交互向导里该项回车会自动生成一个强密码。")
+    # 端口跳跃: 服务端是 iptables nat REDIRECT (Xray udphop 是 client only);
+    # 写进 share_meta.mport, M YAML 写 ports/hop-interval, 删节点时摘规则。
+    fld("mport", "UDP 端口跳跃范围", "text", default="", group="transport",
+        help="例如 30000-31000。服务端会用 iptables 把该 UDP 端口段 REDIRECT 到节点端口"
+             "（所以需要 iptables 权限；加不上会明确失败，不会只写一个假字段）。"
+             "客户端 YAML 写 ports: <范围> + hop-interval: 10，链接写 mport=。")
+    # 伪装: 内核 infra/conf/transport_method.go 的 Masquerade 支持 404/string/file/proxy。
+    fld("masquerade_type", "伪装类型", "enum", default="404", group="transport",
+        values=["404", "string", "file", "proxy"],
+        help="非代理请求返回什么: 404=空响应(默认)；string=固定内容；file=本机目录；"
+             "proxy=反代到 URL。Xray 的 settings.masquerade。")
+    fld("masquerade_value", "伪装内容/目录/URL", "text", default="", group="transport",
+        show_if={"masquerade_type": ["string", "file", "proxy"]},
+        help="type=string 时是 content；file 时是 dir；proxy 时是 url（http/https）。"
+             "404 不需要这个值。")
 
 # ---- 回落 (fallbacks) ----------------------------------------------------
 #
@@ -2790,7 +2866,7 @@ data = {
     "fields": F,
     "meta": {
         "schema": 1,
-        "source": "conf/mknode.sh:479 mk_arg_usage()（19 个旗标）+ "
+        "source": "conf/mknode.sh mk_arg_usage()（旗标原文）+ "
                   "conf/lib/preset.sh:X_PRESETS",
         "preset_source": "x_preset_count / x_preset_field / _p_tier_of / "
                          "x_preset_default_list 现算（本层不留第二份表）",
@@ -2828,6 +2904,14 @@ data = {
             "xray 允许空串（hex 解码成全零 sid，仍校验 REALITY 公钥），"
             "但空 sid 只适用于单用户/单客户端 —— 多用户区分要用非空 8 位十六进制。"
             "创建回执的 data.short_id 会如实回显，为空时 data.notes 里带这条限制。",
+            "★ 客户端 uTLS 指纹 fingerprint 只在 vless/vmess/trojan 的 TLS/REALITY 预置出现；"
+            "hysteria2 不提供（Mihomo hysteria2.go 没有 client-fingerprint，它的 fingerprint 是证书 pin）。",
+            "★ hysteria2 的 upmbps/downmbps 是逐节点带宽，留空跟随全局 .hy2-bandwidth（默认 60/200）；"
+            "用户显式填的值写进 share_meta 并优先于全局文件（不再静默被覆盖）。",
+            "★ hysteria2 的 obfs=salamander 走 streamSettings.finalmask.udp（不是旧 settings.obfs）；"
+            "obfs_password 必填且与开关成对。mport 会真的加 iptables REDIRECT 规则，加不上则建节点失败。",
+            "★ hysteria2 的 masquerade_type/value 写 settings.masquerade；404=默认空响应。"
+            "domain/SNI 仍由 domain 字段给（hy2 TLS 预置可见）。",
             "★ 回落 (fallbacks) 只有 vless/trojan 有（schema 别的协议里干脆没有这几个键）。"
             "fallbacks 是**数组**（type=json）：每条 {dest,name,alpn,path,xver}，"
             "数组顺序原样写进 settings.fallbacks（★ 内核按 (name,alpn,path) 精确匹配，"
@@ -2948,7 +3032,12 @@ FLAGS = {"proto": "--proto", "preset": "--preset", "port": "--port",
          "dest": "--dest", "cert": "--cert", "key": "--key",
          "uuid": "--uuid", "password": "--password", "method": "--method",
          "user": "--user", "xhttp_mode": "--xhttp-mode", "ech": "--ech",
-         "reality_key": "--reality-key", "reality_pub": "--reality-pub"}
+         "reality_key": "--reality-key", "reality_pub": "--reality-pub",
+         "fingerprint": "--fingerprint", "upmbps": "--upmbps",
+         "downmbps": "--downmbps", "mport": "--mport", "obfs": "--obfs",
+         "obfs_password": "--obfs-password",
+         "masquerade_type": "--masquerade-type",
+         "masquerade_value": "--masquerade-value"}
 # ★ 回落 (fallbacks) **没有 argv 旗标**: conf/mknode.sh 的 argv 前端只有
 #   --proto/--preset/--port/--tier/… 这张表里的那些，回落的唯一真源是
 #   环境变量 MK_FALLBACK_PORT（mknode.sh 传进 python opts 的 fallback_port，
@@ -2970,7 +3059,8 @@ ECHO = ("proto", "preset", "port", "tier", "tag", "domain", "dest",
 # key 只写回 bash 变量（配对/存在性校验要用），**不**进 effective 回执。
 EFF = ("proto", "preset", "port", "tier", "tag", "domain", "dest",
        "cert", "key", "xhttp_mode", "ech", "method", "user",
-       "fallback_dest")
+       "fallback_dest", "fingerprint", "upmbps", "downmbps", "mport",
+       "obfs", "masquerade_type", "masquerade_value")
 
 
 def die(field, msg):

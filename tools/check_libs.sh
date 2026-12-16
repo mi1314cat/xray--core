@@ -77,7 +77,11 @@ done <<< "$SHAPE"
 X=""
 command -v xray >/dev/null 2>&1 && X=$(command -v xray)
 [[ -z "$X" && -x /root/catmi/xray/xrayls ]] && X=/root/catmi/xray/xrayls
-if [[ -n "$X" ]]; then
+if [[ -n "${XRAY_SKIP_E2E:-}" ]]; then
+    # 跑 e2e 要起真 xray 进程、逐个协议发流量; 只想验证其余静态/单元契约时
+    # 可以显式跳过 (默认不跳过)。跳过要打印出来, 不能静默当成通过。
+    printf '  - 已按 XRAY_SKIP_E2E=1 跳过完整链路 (e2e_protocols.sh)\n'
+elif [[ -n "$X" ]]; then
     if out=$(XRAY_BIN="$X" WORK="$TMP/e2e" bash "$ROOT/tools/e2e_protocols.sh" 2>&1); then
         n=$(printf '%s' "$out" | grep -c '链路打通')
         ok "完整链路 $n 种协议/传输全部打通"
@@ -1612,6 +1616,19 @@ got=$(bash -c "source '$LIB/naming.sh'; x_node_tag trojan 2 reality")
 assert_eq "$got" "x-trojan02-REALITY" "REALITY 节点 tag"
 got=$(bash -c "source '$LIB/naming.sh'; x_node_tag vmess 1 tls cdn")
 assert_eq "$got" "x-vmess01-TLS-CDN" "CDN 节点带 -CDN 后缀"
+# -CDN 只在真能走橙云的 (TLS + HTTP 类传输 + vless/vmess/trojan) 上加。
+got=$(bash -c "source '$LIB/naming.sh'; x_node_tag hysteria2 1 tls cdn hysteria")
+assert_eq "$got" "x-hysteria201-TLS" "Hysteria2 (UDP/QUIC) 不加 -CDN"
+got=$(bash -c "source '$LIB/naming.sh'; x_node_tag vless 1 reality cdn tcp")
+assert_eq "$got" "x-vless01-REALITY" "REALITY 不加 -CDN"
+got=$(bash -c "source '$LIB/naming.sh'; x_node_tag vless 1 tls cdn tcp")
+assert_eq "$got" "x-vless01-TLS" "裸 TCP+TLS 不加 -CDN"
+got=$(bash -c "source '$LIB/naming.sh'; x_node_tag vless 1 tls cdn xhttp")
+assert_eq "$got" "x-vless01-TLS-CDN" "XHTTP+TLS 保留 -CDN"
+got=$(bash -c "source '$LIB/naming.sh'; x_node_tag vmess 1 tls cdn ws")
+assert_eq "$got" "x-vmess01-TLS-CDN" "WS+TLS 保留 -CDN"
+got=$(bash -c "source '$LIB/naming.sh'; x_node_tag vless 1 tls cdn httpupgrade")
+assert_eq "$got" "x-vless01-TLS-CDN" "HTTPUpgrade+TLS 保留 -CDN"
 got=$(bash -c "source '$LIB/naming.sh'; x_node_tag vless 12 tls")
 assert_eq "$got" "x-vless12-TLS" "两位数编号不补零"
 got=$(bash -c "source '$LIB/naming.sh'; x_node_tag vless 100 none")
@@ -1628,12 +1645,16 @@ ND="$TMP/naming"; mkdir -p "$ND"
 printf '{"inbounds":[{"tag":"x-vless01-TLS"}]}' > "$ND/a.json"
 printf '{"inbounds":[{"tag":"x-vless07-TLS-CDN"}]}' > "$ND/b.json"
 printf '{"inbounds":[{"tag":"x-trojan02-REALITY"}]}' > "$ND/c.json"
+# 老命名的 hysteria2 节点带 -CDN; 新编号必须还能认出它 (不能从头再建 01)
+printf '{"inbounds":[{"tag":"x-hysteria201-TLS-CDN"}]}' > "$ND/hy2.json"
 got=$(bash -c "source '$LIB/naming.sh'; x_next_index vless '$ND'")
 assert_eq "$got" "8" "下一个 vless 编号 = 已有最大 + 1"
 got=$(bash -c "source '$LIB/naming.sh'; x_next_index trojan '$ND'")
 assert_eq "$got" "3" "下一个 trojan 编号"
 got=$(bash -c "source '$LIB/naming.sh'; x_next_index ss '$ND'")
 assert_eq "$got" "1" "没有同协议节点时从 1 开始"
+got=$(bash -c "source '$LIB/naming.sh'; x_next_index hysteria2 '$ND'")
+assert_eq "$got" "2" "老 hysteria2 节点的 -CDN 后缀不影响编号解析"
 # 坏文件不能让编号计算崩掉
 printf 'not json' > "$ND/bad.json"
 got=$(bash -c "source '$LIB/naming.sh'; x_next_index vless '$ND'")
@@ -4340,6 +4361,70 @@ PYX
 )
 assert_eq "$_HY" "finalmask-ok,pair-ok,clean-ok,hy2-yaml-ok" \
     "Hysteria2 混淆: 服务端 finalmask / mihomo 成对字段 / 不开时干净 / hy2 能出 YAML"
+
+# ③z Hysteria2 客户端/服务端新字段:
+#   up/down、alpn、obfs、ports/hop、masquerade、逐节点带宽优先级,
+#   以及 uTLS 指纹只给真有的协议 (hy2 的 Mihomo fingerprint 是证书 pin)。
+HYX="$TMP/hy2extra"; rm -rf "$HYX"; mkdir -p "$HYX"
+_HYFIELD=$(python3 - "$LIB" "$ROOT" "$HYX" <<'PYX'
+import os, sys, json, tempfile
+lib, root, base = sys.argv[1:4]
+sys.path.insert(0, lib)
+os.environ["XRAY_BASE"] = base
+import nodes, node_build as NB, to_mihomo as M
+f = NB.build("hysteria2", "hysteria", "tls",
+             {"listen": "0.0.0.0", "port": 40452, "password": "pw",
+              "domain": "hy2.example", "sni": "hy2.example",
+              "cert_file": "/tmp/c", "key_file": "/tmp/k",
+              "hy2_obfs_password": "obfspw",
+              "masquerade_type": "string", "masquerade_value": "hi"})
+ib = f["inbounds"][0]
+out = []
+udp = ((ib["streamSettings"].get("finalmask") or {}).get("udp") or [{}])[0]
+out.append("obfsfm" if udp.get("type") == "salamander" else "no-obfsfm")
+out.append("masq" if (ib["settings"].get("masquerade") or {}).get("type") == "string" else "no-masq")
+meta = {"host": "hy2.example", "port": 40452, "tier": "cdn",
+        "mport": "30000-31000", "upmbps": 45, "downmbps": 200}
+p = M.proxy(M.node_from_fragment(f, meta, name="hy2")) or {}
+out.append("bw" if p.get("up") == "45 Mbps" and p.get("down") == "200 Mbps" else "no-bw")
+out.append("alpn" if p.get("alpn") == ["h3"] else "no-alpn")
+out.append("obfs" if p.get("obfs") == "salamander" and p.get("obfs-password") == "obfspw" else "no-obfs")
+out.append("hop" if p.get("ports") == "30000-31000" and p.get("hop-interval") == 10 else "no-hop")
+out.append("no-tls" if "tls" not in p else "LEAK-tls")
+out.append("no-cfp" if "client-fingerprint" not in p else "LEAK-cfp")
+# hy2 的 meta.fingerprint 是证书 pin 的方向, 绝不能变成 client-fingerprint
+meta2 = dict(meta, fingerprint="firefox", pinned_cert_sha256="a" * 64)
+p2 = M.proxy(M.node_from_fragment(f, meta2, name="hy2")) or {}
+out.append("pin" if ("client-fingerprint" not in p2 and p2.get("fingerprint") == "a" * 64) else "pin-BAD")
+# vless TLS 的客户端指纹必须进 client-fingerprint
+fv = NB.build("vless", "xhttp", "tls",
+              {"listen": "0.0.0.0", "port": 443, "password": "",
+               "uuid": "11111111-1111-1111-1111-111111111111",
+               "domain": "v.example", "sni": "v.example",
+               "cert_file": "/tmp/c", "key_file": "/tmp/k", "path": "/x"})
+pv = M.proxy(M.node_from_fragment(fv, {"host": "v.example", "port": 443,
+                                       "tier": "cdn", "fingerprint": "firefox"},
+                                  name="v")) or {}
+out.append("tls-fp" if pv.get("client-fingerprint") == "firefox" else "tls-fp-BAD")
+# 带宽优先级: 逐节点 meta → 全局 .hy2-bandwidth → 默认 60/200
+d = nodes.hy2_client_bandwidth({})
+with open(os.path.join(base, ".hy2-bandwidth"), "w", encoding="utf-8") as fh:
+    fh.write("45 170\n")
+g = nodes.hy2_client_bandwidth({})
+m = nodes.hy2_client_bandwidth({"upmbps": 30, "downmbps": 100})
+os.remove(os.path.join(base, ".hy2-bandwidth"))
+out.append("bwprio" if (d == (60, 200) and g == (45, 170) and m == (30, 100)) else "bwprio-BAD")
+# 分享链接: obfs 成对 + mport + up/down
+n_ext = nodes.extract(ib, "x-hy2field-TLS.json", f)
+link = nodes.build_share_link(n_ext, meta) or ""
+out.append("link" if all(x in link for x in
+          ("up=45", "down=200", "obfs=salamander", "obfs-password=obfspw",
+           "mport=30000-31000", "alpn=h3")) else "link-BAD")
+print(",".join(out))
+PYX
+)
+assert_eq "$_HYFIELD" "obfsfm,masq,bw,alpn,obfs,hop,no-tls,no-cfp,pin,tls-fp,bwprio,link" \
+    "Hysteria2 新字段: finalmask/伪装/up-down/alpn/obfs/ports/hop/指纹语义/带宽优先级/链接"
 
 # ③ 两条建节点路径必须给**同一个** xhttp mode。
 #    实测过的缺陷: 菜单 13 (mknode) 给 stream-up, 菜单 14/15 (preset_batch)

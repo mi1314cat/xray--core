@@ -23,7 +23,10 @@
 #
 #   · 全小写协议名 + 两位编号: 排序稳定, 前缀筛选准确
 #   · 安全等级大写: 一眼看出 TLS / REALITY / none
-#   · CDN 后缀: 表明这个节点是走 CDN 的 (与直连节点区分)
+#   · CDN 后缀: 只加在**真能走 Cloudflare 橙云**的节点上 (TLS + HTTP 类
+#     传输 + vless/vmess/trojan)。REALITY / Hysteria2 / 裸 TCP / 无加密 /
+#     Shadowsocks 永远不加 —— 它们挂了 -CDN 会让用户以为能挂橙云, 实际
+#     回源必失败。见 x_cdn_capable()。
 #   · **x- 前缀**: 三个内核共用一个服务器时能认出这是 Xray 建的
 # =============================================================
 
@@ -52,20 +55,61 @@ x_sec_slug() {
     esac
 }
 
-# x_node_tag <协议> <编号> [安全] [cdn]
+# uTLS 客户端指纹白名单 —— 与 conf/share.sh 的 X_UTLS_FINGERPRINTS 同一张表。
+# Sing-box 1.14.2 逐值 check 实测通过; 别的写法会被客户端静默忽略/拒绝。
+# mknode 的非交互 --fingerprint、kctl schema 与换指纹菜单都读这一份。
+X_UTLS_FINGERPRINTS=(chrome firefox edge safari 360 qq ios android random randomized)
+X_DEFAULT_UTLS_FP="chrome"
+
+# x_cdn_capable <协议> <传输> <安全> → 0 = 能走 Cloudflare 橙云 (可加 -CDN)
+#
+# 判据是**传输能力**, 不是"用户选了 cdn 档":
+#   · 橙云免费档只代理 HTTP(S) / WebSocket / gRPC / XHTTP 这类它看得懂的
+#     HTTP 语义流量;
+#   · REALITY 要求客户端直连伪装站点完成握手, 橙云回源接不了;
+#   · Hysteria2 是 UDP/QUIC, 橙云不转发 UDP;
+#   · 裸 TCP (raw/tcp) 橙云也转发不了 (Spectrum 是另一个付费产品);
+#   · security=none 没有 TLS 层, 橙云边缘无从回源;
+#   · Shadowsocks / socks / http 没有可被橙云代理的 HTTP 形态。
+x_cdn_capable() {
+    local p t s
+    p=$(x_proto_slug "${1:-}")
+    t="${2:-}"; t="${t,,}"
+    s=$(x_sec_slug "${3:-}")
+    [[ "$s" == "TLS" ]] || return 1
+    case "$p" in vless|vmess|trojan) ;; *) return 1 ;; esac
+    case "$t" in
+        xhttp|ws|websocket|httpupgrade|grpc|h2) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# x_node_tag <协议> <编号> [安全] [cdn] [传输]
 #
 # 编号补零到两位 (1 -> 01); 已经两位以上的原样 (100 -> 100)。
+# 第 5 个参数 (传输) 给了时, 只有 x_cdn_capable 为真才加 -CDN;
+# 不给时保留旧调用方语义 (只拦明显永远不能走橙云的协议/安全层),
+# 这样 x_node_tag vmess 1 tls cdn 这类存量调用/测试不回归。
 x_node_tag() {
     local proto; proto=$(x_proto_slug "${1:-node}")
     local idx="${2:-1}"
     local sec;   sec=$(x_sec_slug "${3:-none}")
     local cdn="${4:-}"
+    local tr="${5:-}"
 
     [[ "$idx" =~ ^[0-9]+$ ]] || idx=1
     (( idx < 10 )) && idx="0$idx"
 
     local tag="x-${proto}${idx}-${sec}"
-    [[ "$cdn" == "cdn" || "$cdn" == "1" ]] && tag="${tag}-CDN"
+    if [[ "$cdn" == "cdn" || "$cdn" == "1" ]]; then
+        if [[ -n "$tr" ]]; then
+            x_cdn_capable "$proto" "$tr" "$sec" && tag="${tag}-CDN"
+        else
+            case "$proto" in hysteria2|ss|ss2022) ;; *)
+                [[ "$sec" == "REALITY" ]] || tag="${tag}-CDN" ;;
+            esac
+        fi
+    fi
     printf '%s' "$tag"
 }
 
@@ -195,12 +239,13 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
             printf '  显示名  : <旗帜> <服务器前缀>-<节点名>\n'
             printf '  当前服务器标识: %s   （例如显示名: %s）\n\n' \
                 "$(x_server_id)" "$(x_display_name x-vless01-TLS)"
-            for a in "vless 1 tls" "vless 12 tls cdn" "trojan 2 reality" \
-                     "vmess 1 tls cdn" "ss 3 none" "hysteria2 1 tls" "SS2022 4 none"; do
+            for a in "vless 1 tls" "vless 12 tls cdn xhttp" "trojan 2 reality" \
+                     "vmess 1 tls cdn ws" "vless 3 tls cdn tcp" \
+                     "hysteria2 1 tls cdn hysteria" "ss 3 none" "SS2022 4 none"; do
                 # shellcheck disable=SC2086
                 printf '    %-24s %s\n' "$a" "$(x_node_tag $a)"
             done
             ;;
-        *) echo "用法: naming.sh [demo|tag <协议> <编号> [安全] [cdn]|next <协议> [conf目录]]" >&2; exit 1 ;;
+        *) echo "用法: naming.sh [demo|tag <协议> <编号> [安全] [cdn] [传输]|next <协议> [conf目录]]" >&2; exit 1 ;;
     esac
 fi

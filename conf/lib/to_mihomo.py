@@ -53,6 +53,36 @@ def _server(value, default=""):
     return s or default
 
 
+def _hy2_client_bandwidth(meta):
+    """Hysteria2 客户端带宽, 与分享链接共用 nodes 侧的同一口径。
+
+    nodes.hy2_client_bandwidth() 已实现「逐节点 meta → 全局 .hy2-bandwidth
+    → 默认 60/200」。这里不重写优先级, 只做找不到 nodes 时的最小兜底
+    (正常安装/测试里 conf/lib 一定在 sys.path 上)。
+    """
+    try:
+        import nodes as _nodes
+        return _nodes.hy2_client_bandwidth(meta)
+    except Exception:                                           # noqa: BLE001
+        meta = meta or {}
+
+        def _pick(*keys):
+            for k in keys:
+                v = meta.get(k)
+                if v is None:
+                    continue
+                try:
+                    n = int(str(v).strip())
+                except (TypeError, ValueError):
+                    continue
+                if n > 0:
+                    return n
+            return None
+
+        return (_pick("upmbps", "up") or 60,
+                _pick("downmbps", "down") or 200)
+
+
 # ================================================================ 片段 → 节点视图
 #
 # ★ 为什么需要这一层 (原来没有, 所以本文件一直没有生产调用方)
@@ -152,6 +182,10 @@ def node_from_fragment(frag, meta=None, name=None):
         node["password"] = (clients[0].get("password") if clients else "") or ""
     elif ib.get("protocol") in ("hysteria", "hysteria2"):
         node["password"] = (clients[0].get("auth") if clients else "") or ""
+        # 逐节点带宽 (meta) → 全局 .hy2-bandwidth → 默认 60/200。
+        # 分享链接与 Mihomo 必须用同一个值, 所以两边都调 nodes 的那一份实现。
+        node["hy2_up"], node["hy2_down"] = _hy2_client_bandwidth(meta)
+        node["hy2_mport"] = str(meta.get("mport") or "").strip()
     elif ib.get("protocol") == "shadowsocks":
         node["method"] = settings.get("method") or ""
         node["password"] = settings.get("password") or ""
@@ -169,7 +203,8 @@ def node_from_fragment(frag, meta=None, name=None):
     # ws/httpupgrade 的分支误以为有 path, 也会让 grpc 的取值来源变模糊。
     if net == "grpc" and node["grpc_service"]:
         node["path"] = ""
-    node["alpn"] = (ss.get("tlsSettings") or {}).get("alpn") or []
+    node["alpn"] = ((ss.get("tlsSettings") or {}).get("alpn")
+                    or meta.get("alpn") or [])
     # Hysteria2 的 salamander 混淆在 streamSettings.finalmask.udp 里 (全小写)。
     _fm = ss.get("finalmask") or {}
     for _m in (_fm.get("udp") or []):
@@ -208,6 +243,12 @@ def node_from_fragment(frag, meta=None, name=None):
                 node["sni"] = ""
         node["pinned_cert_sha256"] = (meta.get("pinned_cert_sha256")
                                       or ts.get("pinnedPeerCertSha256") or "")
+        # 客户端 uTLS 指纹默认 chrome。只对真正有 ClientHello 伪装层的协议
+        # 生效 (vless/vmess/trojan); hysteria2 的 fingerprint 是证书 pin,
+        # 不能拿它当 client-fingerprint 写出去。
+        if (node.get("protocol") in ("vless", "vmess", "trojan")
+                and not node.get("fingerprint")):
+            node["fingerprint"] = "chrome"
         # 服务端字段是 echServerKeys, 客户端才是 echConfigList —— 库里不能互相顶替。
         # 元数据里的 `ech` 如果是 True (只声明"开了") 而不是一串配置, 就不能当
         # config 用: 喂给 mihomo 会得到 config: "True"。
@@ -491,6 +532,25 @@ def proxy(node):
         if obfs:
             out["obfs"] = "salamander"
             out["obfs-password"] = obfs
+        # 带宽: Mihomo 官方字段 `up`/`down` 是 string (common/utils/mbps.go
+        # 支持 "100 Mbps" / 纯数字), 官方示例用带单位字符串。这里统一成
+        # "<N> Mbps" —— 比裸数字更不容易被其它 YAML 解析器改成 int。
+        _up = node.get("hy2_up") or node.get("upmbps") or 60
+        _down = node.get("hy2_down") or node.get("downmbps") or 200
+        out["up"] = "%d Mbps" % int(_up)
+        out["down"] = "%d Mbps" % int(_down)
+        # ALPN: hy2 走 QUIC, 默认 h3; 节点 tlsSettings.alpn/meta 有就沿用。
+        _alpn = node.get("alpn") or ["h3"]
+        if isinstance(_alpn, str):
+            _alpn = [x.strip() for x in _alpn.split(",") if x.strip()]
+        out["alpn"] = [str(x) for x in _alpn if str(x).strip()] or ["h3"]
+        # 端口跳跃: Mihomo 用 `ports` + `hop-interval` (string, 秒)。
+        # 服务端由 deploy 的 iptables REDIRECT 承接; 只写客户端字段而无规则是
+        # 假配置, 所以 deploy 那边失败会拒绝建节点。
+        _mport = str(node.get("hy2_mport") or node.get("mport") or "").strip()
+        if _mport:
+            out["ports"] = _mport
+            out["hop-interval"] = 10
     elif proto == "socks":
         out = {
             "name": str(node.get("name") or node.get("tag") or "x"),
@@ -593,8 +653,11 @@ def proxy(node):
         #   缺了整条节点连不上, 而产物只差这一个字段, 肉眼很难看出来。
         if str(node.get("dl_security") or "").strip().lower() == "reality":
             out["client-fingerprint"] = str(node.get("fingerprint") or "chrome")
-        elif node.get("fingerprint"):
+        elif (proto in ("vless", "vmess", "trojan")
+              and node.get("fingerprint")):
             # 普通 TLS 节点也带 uTLS 指纹 —— 换指纹就是要它真的作用到握手。
+            # ★ Hy2 没有 client-fingerprint (adapter/outbound/hysteria2.go
+            #   的字段表里只有证书 pin 的 fingerprint), 写了会被静默忽略。
             out["client-fingerprint"] = str(node["fingerprint"])
         if node.get("pinned_cert_sha256"):
             # ★ mihomo 的证书钉扎字段叫 `fingerprint`, 值是**证书 DER 的
@@ -641,6 +704,12 @@ def proxy(node):
     #        改成 sni 之后正常。
     if proto in ("trojan", "hysteria", "hysteria2", "tuic", "anytls") and "servername" in out:
         out["sni"] = out.pop("servername")
+
+    # Hysteria2 的 Mihomo 出站没有 `tls` 字段 (它的 Hysteria2Option 结构里
+    # 只有 sni/skip-cert-verify/fingerprint/alpn 等, TLS 是协议本身)。前面
+    # sec=tls 分支统一写的 tls: true 对它没有意义, 照官方示例去掉。
+    if proto in ("hysteria", "hysteria2"):
+        out.pop("tls", None)
 
     return out
 

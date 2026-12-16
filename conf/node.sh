@@ -511,6 +511,43 @@ for t in sorted(tags):
 }
 
 # ---------------------------------------------------------------- 删除
+# Hysteria2 的端口跳跃是服务端 iptables nat 规则 (Xray 的 udphop 是
+# client only)。删节点时必须把规则一起摘掉, 否则端口段会一直 REDIRECT 到
+# 一个已经没人听的端口。规则不在/iptables 缺失时只告警, 不阻断删节点。
+cleanup_hy2_hop_for() { # <tag> <fragment>
+    local tag="$1" f="$2" port rng out
+    [[ -f "$f" ]] || return 0
+    # 规则参数: 节点端口 (片段) + 跳跃范围 (share_meta.mport)
+    port=$(py -c '
+import json,sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+ib = (d.get("inbounds") or [{}])[0]
+print(ib.get("port") or "")
+' "$f" 2>/dev/null)
+    rng=$(SHARE_DIR="$SHARE_DIR" TAG="$tag" LIB="$LIB_DIR" py -c '
+import os, sys
+sys.path.insert(0, os.environ["LIB"])
+import share_meta
+m = share_meta.load(os.environ["SHARE_DIR"], os.environ["TAG"]) or {}
+print(m.get("mport") or "")
+' 2>/dev/null)
+    [[ -n "$port" && -n "$rng" ]] || return 0
+    out=$(PORT="$port" RNG="$rng" LIB="$LIB_DIR" py -c '
+import os, sys
+sys.path.insert(0, os.environ["LIB"])
+import deploy
+ok, why = deploy.remove_hy2_hop(os.environ["PORT"], os.environ["RNG"])
+print(("OK|" if ok else "FAIL|") + (why or ""))
+' 2>&1)
+    case "$out" in
+        OK\|*) return 0 ;;
+        *) warn "Hysteria2 端口跳跃规则没摘掉 ($rng → $port): ${out#FAIL|}"; return 1 ;;
+    esac
+}
+
 # 返回 0 = 节点已删除且服务已重载; 1 = 用户取消; 2 = 失败已回滚
 node_delete() {
     local tag="$1"
@@ -549,6 +586,7 @@ node_delete() {
     # 必须放在移走片段**之前**: 端口与传输是从片段里读出来的, 片段没了就读不到。
     # 失败不阻断删除 (节点本身还是要删掉), 但会明确告警。
     cleanup_nginx_for "$tag" || true
+    cleanup_hy2_hop_for "$tag" "$f" || true
 
     # --- 第 1 步: 移走片段 (留备份以便回滚) ---
     local bak="${f}.del-bak"
@@ -719,6 +757,7 @@ node_delete_all() {
         f="$CONF_DIR/$t.json"
         [[ -f "$f" ]] || { f=$(node_file "$t" 2>/dev/null) || f=""; }
         [[ -n "$f" && -f "$f" ]] || continue
+        cleanup_hy2_hop_for "$t" "$f" || true
         mv "$f" "$bak/" 2>/dev/null && moved=$((moved + 1))
     done
     if (( moved == 0 )); then
