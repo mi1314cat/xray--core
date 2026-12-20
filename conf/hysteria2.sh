@@ -961,6 +961,9 @@ EOF
         print_warn "找不到 lib/deploy.py，分享元数据未刷新"
     fi
 
+    # ---- 防火墙放行（catSafety 优先；无则回退内置逻辑）----
+    open_udp_port "$hysteria_port"
+
     print_ok "配置生成成功"
     echo -e "编号: $index\n端口: $hysteria_port\nUUID: $uuid\n域名: $domain\n证书: $CERT_FILE $([[ "$CERT_TRUSTED" == "true" ]] && echo "CA可信真证书" || echo "自签")\n监听: $listen_ip\n服务端配置: $CONF_DIR/$PROTO-$index.json\nXray客户端片段: $xray_client_file\nmihomo客户端: $mihomo_file\n分享链接: $OUT_DIR/hy2_share-$index.txt" >&2
     echo "$link" >&2
@@ -1003,6 +1006,8 @@ delete_config() {
     if [[ -f "$file" ]]; then
         local cert
         cert=$(jq -r '.inbounds[0].streamSettings.tlsSettings.certificates[0].certificateFile' "$file")
+        local listen_port
+        listen_port=$(jq -r '.inbounds[0].port // empty' "$file")
 
         rm -f "$file"
 
@@ -1023,6 +1028,12 @@ delete_config() {
             local p
             p=$(jq -r '.port // empty' "$OUT_DIR/hy2_meta-$pad.json")
             remove_port_hopping "$hop" "$p"
+            [[ -z "$listen_port" ]] && listen_port="$p"
+        fi
+
+        # 撤销防火墙放行（catSafety 优先；无则不盲目删通用规则）
+        if [[ -n "$listen_port" ]]; then
+            close_udp_port "$listen_port"
         fi
 
         # 同步删除客户端产物
@@ -1035,24 +1046,115 @@ delete_config() {
 # ================================
 # 主菜单（增加防火墙放行 UDP）
 # ================================
-open_udp_port() {
-    local port="$1"
+
+# ---- 防火墙联动（catSafety 优先，缺失则回退原逻辑）----
+_XRAY_FW_HINTED=false
+
+_xray_fw_has_catsafety() {
+    command -v catSafety >/dev/null 2>&1 || [ -f /opt/catSafety/api.sh ]
+}
+
+_xray_fw_hint_once() {
+    if [ "${_XRAY_FW_HINTED}" != "true" ]; then
+        print_warn "未检测到 catSafety，已回退脚本内置防火墙规则（不阻断）"
+        _XRAY_FW_HINTED=true
+    fi
+}
+
+_xray_fw_via_catsafety() {
+    # $1=open|close  $2=port  $3=proto(tcp|udp)
+    # v2 契约：CLI `catSafety port open <owner> <port> --proto ...`；函数 `catsafety_open <owner> <portspec...>`
+    local action="$1" port="$2" proto="${3:-udp}"
+    local portspec="${proto}:${port}"
+
+    if command -v catSafety >/dev/null 2>&1; then
+        # v2 CLI（owner 在前）；先尝试带 --family both，失败再兼容不带该参数的版本
+        catSafety port "$action" xray "$port" --proto "$proto" --family both >/dev/null 2>&1 && return 0
+        catSafety port "$action" xray "$port" --proto "$proto" >/dev/null 2>&1 && return 0
+        return 1
+    fi
+
+    # 仅有 api.sh 时加载函数接口（source 型函数库，无 CLI 分发）
+    if [ -f /opt/catSafety/api.sh ]; then
+        # shellcheck disable=SC1091
+        . /opt/catSafety/api.sh 2>/dev/null || return 1
+        case "$action" in
+            open)
+                if command -v catsafety_open >/dev/null 2>&1; then
+                    catsafety_open xray "$portspec" --family both >/dev/null 2>&1 && return 0
+                    catsafety_open xray "$portspec" >/dev/null 2>&1 && return 0
+                fi
+                ;;
+            close)
+                if command -v catsafety_close >/dev/null 2>&1; then
+                    catsafety_close xray "$portspec" --family both >/dev/null 2>&1 && return 0
+                    catsafety_close xray "$portspec" >/dev/null 2>&1 && return 0
+                fi
+                ;;
+        esac
+        return 1
+    fi
+
+    return 1
+}
+
+xray_fw_open() {
+    # $1=port  $2=proto(tcp|udp, default udp)
+    local port="$1" proto="${2:-udp}"
+    if _xray_fw_has_catsafety; then
+        if _xray_fw_via_catsafety open "$port" "$proto"; then
+            print_ok "端口 ${port}/${proto} 已通过 catSafety 放行 (owner=xray)"
+            return 0
+        fi
+        print_warn "catSafety 已安装但放行 ${port}/${proto} 失败；请检查 catSafety 状态/权限（owner=xray）"
+        return 1
+    fi
+
+    _xray_fw_hint_once
     local opened_any=true
     if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
-        ufw allow "$port/udp" >/dev/null 2>&1 || opened_any=false
+        ufw allow "${port}/${proto}" >/dev/null 2>&1 || opened_any=false
     elif command -v firewall-cmd >/dev/null && firewall-cmd --state 2>/dev/null | grep -q running; then
-        firewall-cmd --zone=public --add-port="$port/udp" --permanent >/dev/null 2>&1 || opened_any=false
+        firewall-cmd --zone=public --add-port="${port}/${proto}" --permanent >/dev/null 2>&1 || opened_any=false
         firewall-cmd --reload >/dev/null 2>&1
     elif command -v iptables >/dev/null; then
-        iptables -C INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || \
-            iptables -I INPUT -p udp --dport "$port" -j ACCEPT
+        iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || \
+            iptables -I INPUT -p "$proto" --dport "$port" -j ACCEPT || opened_any=false
     fi
-    local output
     if $opened_any; then
-        print_ok "UDP 端口 $port 已放行"
-    else
-        print_warn "未检测到防火墙插件，请手动放行 UDP 端口 $port"
+        print_ok "${proto^^} 端口 $port 已放行"
+        return 0
     fi
+    print_warn "未检测到可用防火墙后端，请手动放行 ${proto^^} 端口 $port"
+    return 1
+}
+
+xray_fw_close() {
+    # $1=port  $2=proto(tcp|udp, default udp)
+    local port="$1" proto="${2:-udp}"
+    if _xray_fw_has_catsafety; then
+        if _xray_fw_via_catsafety close "$port" "$proto"; then
+            print_ok "端口 ${port}/${proto} 已通过 catSafety 关闭 (owner=xray)"
+            return 0
+        fi
+        print_warn "catSafety 已安装但关闭 ${port}/${proto} 失败；请检查 catSafety 状态/权限（owner=xray）"
+        return 1
+    fi
+
+    _xray_fw_hint_once
+    # 无 catSafety 时不盲目删除通用防火墙规则，避免误伤其它服务；保持兼容并给出提示。
+    print_warn "未检测到 catSafety，跳过自动撤销 ${port}/${proto} 防火墙规则（如需请手动处理）"
+    return 0
+}
+
+open_udp_port() {
+    local port="$1"
+    xray_fw_open "$port" "udp"
+}
+
+close_udp_port() {
+    local port="$1"
+    xray_fw_close "$port" "udp"
 }
 
 main_menu() {

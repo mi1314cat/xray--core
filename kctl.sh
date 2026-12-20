@@ -484,6 +484,24 @@ print(json.dumps({
                      if b(stok) else
                      {"supported": False,
                       "reason": sreason or "缺少 xray 内核二进制或 conf/ 目录"}),
+    # server.firewall.status：只读防火墙后端探测（不写规则、不改节点行为）。
+    # server.firewall.plan：只读计划（计算后端/命令/是否已放行/引用风险，不写规则）。
+    # apply 仍未实现。
+    "server.firewall.status": {"supported": True, "since": 4, "json": True,
+                               "read_only": True,
+                               "actions": ["status"],
+                               "detection_order": ["catSafety", "ufw", "firewalld", "nft", "iptables"],
+                               "writes": [],
+                               "plan": {"supported": True, "reason": "见 server.firewall.plan（只读）"},
+                               "apply": {"supported": False, "reason": "未实现（本轮只提供 status/plan 只读）"}},
+    "server.firewall.plan": {"supported": True, "since": 4, "json": True,
+                             "read_only": True,
+                             "actions": ["plan"],
+                             "args": {"--op": "allow|deny", "--port": "1-65535",
+                                      "--proto": "tcp|udp|both(default=tcp)", "--name": "optional"},
+                             "detection_order": ["catSafety", "ufw", "firewalld", "nft", "iptables"],
+                             "writes": [],
+                             "apply": {"supported": False, "reason": "未实现（本轮只提供 status/plan 只读）"}},
     "service.control": ({"supported": True, "since": 1, "unit_role": role}
                         if b(svc_ok) else
                         {"supported": False,
@@ -5091,6 +5109,434 @@ except Exception:
   return 0
 }
 
+# --------------------------------------------------------- server firewall status/plan
+# 只读探测/计划：不写任何规则、不改任何节点行为。PCC 侧用来决定是否展示/启用防火墙
+# 联动能力。检测顺序优先 catSafety（与 conf/hysteria2.sh 现有联动口径一致）。
+# plan 仅计算后端/命令/是否已放行/引用风险，不执行。
+cmd_server_firewall() {
+  local act="${1:-}"; shift || true
+  case "$act" in
+    status|plan) ;;
+    "" ) act="status" ;;
+    *) JSON=1; _json_fail UNSUPPORTED "server firewall ${act} 未实现（当前只支持 status/plan；不提供 apply）" "null" 3 ;;
+  esac
+
+  local name="" op="" port="" proto="tcp"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name)  _need_val "$1" "$#" "${2:-}"; name="$2"; shift 2 ;;
+      --op)    _need_val "$1" "$#" "${2:-}"; op="$2"; shift 2 ;;
+      --port)  _need_val "$1" "$#" "${2:-}"; port="$2"; shift 2 ;;
+      --proto) _need_val "$1" "$#" "${2:-}"; proto="$2"; shift 2 ;;
+      --json)  JSON=1; shift ;;
+      *) JSON=1; _json_fail INVALID_ARGUMENT "未知参数: $1" "null" 2 ;;
+    esac
+  done
+
+  if [[ "$act" == "plan" ]]; then
+    [[ -n "$op" ]] || { JSON=1; _json_fail INVALID_ARGUMENT "server firewall plan 需要 --op allow|deny" "null" 2; }
+    case "$op" in allow|deny) ;; *) JSON=1; _json_fail INVALID_ARGUMENT "--op 仅支持 allow|deny" "null" 2 ;; esac
+    [[ -n "$port" ]] || { JSON=1; _json_fail INVALID_ARGUMENT "server firewall plan 需要 --port <1-65535>" "null" 2; }
+    [[ "$port" =~ ^[0-9]+$ && "$port" -ge 1 && "$port" -le 65535 ]] || { JSON=1; _json_fail INVALID_ARGUMENT "--port 必须是 1-65535 的整数" "null" 2; }
+    case "$proto" in tcp|udp|both) ;; *) JSON=1; _json_fail INVALID_ARGUMENT "--proto 仅支持 tcp|udp|both" "null" 2 ;; esac
+  fi
+
+  emit "$(python3 - "$act" "$name" "$op" "$port" "$proto" "$ROOT" <<'PY'
+import json, os, shutil, subprocess, sys
+
+act = sys.argv[1]
+name = sys.argv[2] or None
+op = sys.argv[3] or None
+port_s = sys.argv[4] or None
+proto = sys.argv[5] or "tcp"
+root = sys.argv[6]
+
+def has(cmd):
+    return shutil.which(cmd) is not None
+
+def run(args, timeout=3):
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+    except Exception as e:
+        return 127, "", str(e)[:160]
+
+is_root = (os.geteuid() == 0)
+
+# --- catSafety (优先) ---
+catsafety_cli = has("catSafety")
+catsafety_api = os.path.isfile("/opt/catSafety/api.sh")
+catsafety_available = bool(catsafety_cli or catsafety_api)
+catsafety_detail = []
+if catsafety_cli:
+    catsafety_detail.append("catSafety CLI")
+if catsafety_api:
+    catsafety_detail.append("/opt/catSafety/api.sh")
+catsafety = {
+    "available": catsafety_available,
+    "cli": catsafety_cli,
+    "api_sh": catsafety_api,
+    "detail": " ".join(catsafety_detail) if catsafety_detail else "not found",
+}
+
+# --- ufw ---
+ufw_bin = has("ufw")
+ufw_active = False
+ufw_detail = "not found"
+ufw_status_out = ""
+if ufw_bin:
+    rc, out, _ = run(["ufw", "status"])
+    ufw_status_out = out
+    ufw_active = ("Status: active" in out)
+    ufw_detail = "active" if ufw_active else ("inactive" if rc == 0 else "present")
+ufw = {"available": ufw_bin, "active": ufw_active, "detail": ufw_detail}
+
+# --- firewalld ---
+firewall_cmd = has("firewall-cmd")
+firewalld_running = False
+firewalld_detail = "not found"
+if firewall_cmd:
+    rc, out, _ = run(["firewall-cmd", "--state"])
+    firewalld_running = (rc == 0 and out.strip() == "running")
+    firewalld_detail = "running" if firewalld_running else ("present" if rc == 0 else "present/not-running")
+firewalld = {"available": firewall_cmd, "running": firewalld_running, "detail": firewalld_detail}
+
+# --- nft ---
+nft_bin = has("nft")
+nft_detail = "not found"
+nft_works = False
+if nft_bin:
+    rc, _, _ = run(["nft", "list", "tables"])
+    nft_works = (rc == 0)
+    nft_detail = "usable" if nft_works else "present"
+nft = {"available": nft_bin, "usable": nft_works, "detail": nft_detail}
+
+# --- iptables ---
+iptables_bin = has("iptables")
+iptables_detail = "not found"
+iptables_works = False
+if iptables_bin:
+    rc, _, _ = run(["iptables", "-S"])
+    iptables_works = (rc == 0)
+    iptables_detail = "usable" if iptables_works else "present"
+iptables = {"available": iptables_bin, "usable": iptables_works, "detail": iptables_detail}
+
+# 选择后端：优先 catSafety；然后 ufw(激活)/firewalld(运行中)/nft/iptables。
+# 这是"状态探测/计划"的推荐后端，不代表已写任何规则。
+backend = "none"
+reason = ""
+writable = False
+notes = []
+
+if catsafety_available:
+    backend = "catSafety"
+    writable = bool(is_root)  # 能否实际执行取决于 catSafety 自身权限/状态；这里只做保守探测
+    reason = "检测到 catSafety（优先）" + ("；当前为 root，可尝试调用" if is_root else "；当前非 root，写入能力未知/受限")
+    if not is_root:
+        notes.append("catSafety 已检测到，但当前进程非 root；实际写入需按 catSafety 权限模型判定")
+elif ufw_bin and ufw_active:
+    backend = "ufw"
+    writable = bool(is_root)
+    reason = "ufw 已安装且处于 active" + ("；当前为 root" if is_root else "；当前非 root，不可写")
+elif firewall_cmd and firewalld_running:
+    backend = "firewalld"
+    writable = bool(is_root)
+    reason = "firewalld 已安装且 running" + ("；当前为 root" if is_root else "；当前非 root，不可写")
+elif nft_bin and nft_works:
+    backend = "nft"
+    writable = bool(is_root)
+    reason = "nft 已安装且可用" + ("；当前为 root" if is_root else "；当前非 root，不可写")
+elif iptables_bin and iptables_works:
+    backend = "iptables"
+    writable = bool(is_root)
+    reason = "iptables 已安装且可用" + ("；当前为 root" if is_root else "；当前非 root，不可写")
+elif nft_bin:
+    backend = "nft"
+    writable = False
+    reason = "nft 已安装但探测命令未成功" + ("；当前为 root" if is_root else "；当前非 root")
+    notes.append("nft 命令存在但 `nft list tables` 未成功（可能缺权限/内核支持）")
+elif iptables_bin:
+    backend = "iptables"
+    writable = False
+    reason = "iptables 已安装但探测命令未成功" + ("；当前为 root" if is_root else "；当前非 root")
+    notes.append("iptables 命令存在但 `iptables -S` 未成功（可能缺权限/内核支持）")
+else:
+    backend = "none"
+    writable = False
+    reason = "未检测到可用防火墙后端（catSafety/ufw/firewalld/nft/iptables）"
+
+notes.append("只读探测：未修改任何防火墙规则")
+notes.append("检测顺序：catSafety > ufw(active) > firewalld(running) > nft > iptables")
+
+if act == "status":
+    notes.append("本命令不提供 apply；plan 为只读计算（见 server firewall plan）")
+    out = {
+        "name": name,
+        "backend": backend,
+        "writable": writable,
+        "reason": reason,
+        "notes": notes,
+        "detection_order": ["catSafety", "ufw", "firewalld", "nft", "iptables"],
+        "backends": {
+            "catSafety": catsafety,
+            "ufw": ufw,
+            "firewalld": firewalld,
+            "nft": nft,
+            "iptables": iptables,
+        },
+    }
+    print(json.dumps(out, ensure_ascii=False))
+    sys.exit(0)
+
+# --- plan（只读）：复用上面的后端探测，不写任何规则 ---
+# 参数已在 bash 层校验；这里做防御性校验。
+def _bad(msg, field=None, value=None):
+    err = {"ok": False, "code": "INVALID_ARGUMENT", "message": msg,
+           "data": {"field": field, "value": value} if field else None}
+    print(json.dumps(err, ensure_ascii=False))
+    sys.exit(0)
+
+if op not in ("allow", "deny"):
+    _bad("--op 仅支持 allow|deny", "op", op)
+try:
+    port = int(port_s or "")
+except Exception:
+    port = -1
+if not (1 <= port <= 65535):
+    _bad("--port 必须是 1-65535 的整数", "port", port_s)
+if proto not in ("tcp", "udp", "both"):
+    _bad("--proto 仅支持 tcp|udp|both", "proto", proto)
+
+protos = ["tcp", "udp"] if proto == "both" else [proto]
+
+# 引用风险（只读）：扫描 conf/*.json 是否引用该端口（节点监听/配置中出现该端口值）。
+port_refs = []
+conf_dir = os.path.join(root, "conf")
+if os.path.isdir(conf_dir):
+    needle = str(port)
+    for fn in sorted(os.listdir(conf_dir)):
+        if not fn.endswith('.json'):
+            continue
+        fp = os.path.join(conf_dir, fn)
+        try:
+            txt = open(fp, 'r', encoding='utf-8', errors='ignore').read()
+        except Exception:
+            continue
+        if ('"port": ' + needle) in txt or ('"port":' + needle) in txt or ('"port": "' + needle + '"') in txt:
+            port_refs.append({"file": fp, "match": "port"})
+        elif (':' + needle + '"') in txt:
+            port_refs.append({"file": fp, "match": "endpoint"})
+
+reference_risk = {
+    "level": "high" if (port_refs and op == "deny") else ("medium" if port_refs else "low"),
+    "port_referenced_in_conf": bool(port_refs),
+    "refs": port_refs[:20],
+    "note": ("该端口在 conf/*.json 中出现过引用；deny/close 可能影响现有节点/服务" if (port_refs and op == "deny")
+             else ("该端口在 conf/*.json 中出现过引用；执行前请确认影响范围" if port_refs
+             else "未在 conf/*.json 中发现该端口的直接引用（粗略扫描，非完整语义分析）")),
+}
+
+# 已放行检查（只读、best-effort）
+def check_already_allowed_one(p, pr):
+    # 返回 (bool|None, detail)
+    if backend == "catSafety":
+        if catsafety_cli:
+            for args in (["catSafety", "port", "list"], ["catSafety", "status"]):
+                rc, out, err = run(args, timeout=4)
+                if rc == 0 and out:
+                    hay = out.lower()
+                    token = str(p)
+                    if token in hay and (pr in hay or ("tcp" not in hay and "udp" not in hay)):
+                        return None, {"method": " ".join(args), "result": "port mentioned (ambiguous)", "evidence": out[:300]}
+                    return False, {"method": " ".join(args), "result": "port not mentioned", "evidence": out[:300]}
+            return None, {"method": "catSafety port list/status", "result": "unknown (no readable list output)"}
+        return None, {"method": "catSafety api.sh", "result": "unknown (no CLI list command)"}
+    if backend == "ufw":
+        if not ufw_bin:
+            return None, {"method": "ufw status", "result": "ufw not found"}
+        rc, out, _ = run(["ufw", "status"])
+        if rc != 0:
+            return None, {"method": "ufw status", "result": "ufw status failed"}
+        needle = f"{p}/{pr}".lower()
+        for line in out.splitlines():
+            l = line.strip().lower()
+            if needle in l and "allow" in l:
+                return True, {"method": "ufw status", "result": "allow rule present", "evidence": line.strip()[:200]}
+        return False, {"method": "ufw status", "result": "no allow rule matched"}
+    if backend == "firewalld":
+        if not firewall_cmd:
+            return None, {"method": "firewall-cmd --query-port", "result": "firewall-cmd not found"}
+        rc, out, err = run(["firewall-cmd", "--query-port=" + f"{p}/{pr}"])
+        if rc == 0:
+            return True, {"method": f"firewall-cmd --query-port={p}/{pr}", "result": "yes", "evidence": (out or "yes")[:200]}
+        if rc == 1:
+            return False, {"method": f"firewall-cmd --query-port={p}/{pr}", "result": "no", "evidence": (out or err or "no")[:200]}
+        return None, {"method": f"firewall-cmd --query-port={p}/{pr}", "result": "unknown", "evidence": (out or err)[:200]}
+    if backend == "iptables":
+        if not iptables_bin:
+            return None, {"method": "iptables -C", "result": "iptables not found"}
+        rc, out, err = run(["iptables", "-C", "INPUT", "-p", pr, "--dport", str(p), "-j", "ACCEPT"])
+        if rc == 0:
+            return True, {"method": f"iptables -C INPUT -p {pr} --dport {p} -j ACCEPT", "result": "rule present"}
+        if rc == 1:
+            return False, {"method": f"iptables -C INPUT -p {pr} --dport {p} -j ACCEPT", "result": "rule not present"}
+        return None, {"method": "iptables -C", "result": "unknown", "evidence": (err or out)[:200]}
+    if backend == "nft":
+        if not nft_bin:
+            return None, {"method": "nft list ruleset", "result": "nft not found"}
+        rc, out, err = run(["nft", "list", "ruleset"], timeout=4)
+        if rc != 0:
+            return None, {"method": "nft list ruleset", "result": "nft list ruleset failed", "evidence": (err or out)[:200]}
+        token_port = f"dport {p}"
+        if token_port in out and pr in out:
+            return None, {"method": "nft list ruleset", "result": "port/proto mentioned (ambiguous)", "evidence": token_port}
+        return False, {"method": "nft list ruleset", "result": "no obvious dport match"}
+    return None, {"method": "none", "result": "no backend"}
+
+already_allowed = []
+for pr in protos:
+    v, detail = check_already_allowed_one(port, pr)
+    already_allowed.append({"proto": pr, "already_allowed": v, "detail": detail})
+
+# 计划命令（只读计算，不执行）
+def plan_commands_for(backend_name, p, pr, op_name):
+    # 按 xray 现有约定：allow=open(放行)；deny=close(撤销放行/关闭)，不是插入黑名单拒绝。
+    if backend_name == "catSafety":
+        action = "open" if op_name == "allow" else "close"
+        primary = ["catSafety", "port", action, "xray", str(p), "--proto", pr, "--family", "both"]
+        fallback = ["catSafety", "port", action, "xray", str(p), "--proto", pr]
+        api_note = "若无 catSafety CLI 但有 /opt/catSafety/api.sh：source 后调用 " + ("catsafety_open" if op_name == "allow" else "catsafety_close") + " xray " + pr + ":" + str(p) + " [--family both]"
+        return {
+            "backend": "catSafety",
+            "semantic": "open_allow" if op_name == "allow" else "close_allow",
+            "commands": [primary, fallback],
+            "api_fallback": api_note,
+            "notes": ["按 conf/hysteria2.sh 现有 catSafety 契约计算", "优先 --family both，失败再兼容不带 --family"],
+        }
+    if backend_name == "ufw":
+        if op_name == "allow":
+            return {
+                "backend": "ufw",
+                "semantic": "open_allow",
+                "commands": [["ufw", "allow", f"{p}/{pr}"]],
+                "notes": ["与现有 xray_fw_open 的 ufw 分支一致"],
+            }
+        return {
+            "backend": "ufw",
+            "semantic": "close_allow",
+            "commands": [["ufw", "delete", "allow", f"{p}/{pr}"]],
+            "notes": ["现有 xray 脚本在无 catSafety 时对 close/撤销采取保守跳过（避免误伤通用规则）；此为等价手工参考命令，不会自动执行"],
+            "manual_review_recommended": True,
+        }
+    if backend_name == "firewalld":
+        if op_name == "allow":
+            return {
+                "backend": "firewalld",
+                "semantic": "open_allow",
+                "commands": [["firewall-cmd", "--zone=public", f"--add-port={p}/{pr}", "--permanent"], ["firewall-cmd", "--reload"]],
+                "notes": ["与现有 xray_fw_open 的 firewalld 分支一致"],
+            }
+        return {
+            "backend": "firewalld",
+            "semantic": "close_allow",
+            "commands": [["firewall-cmd", "--zone=public", f"--remove-port={p}/{pr}", "--permanent"], ["firewall-cmd", "--reload"]],
+            "notes": ["现有 xray 脚本在无 catSafety 时对 close/撤销采取保守跳过（避免误伤通用规则）；此为等价手工参考命令，不会自动执行"],
+            "manual_review_recommended": True,
+        }
+    if backend_name == "iptables":
+        if op_name == "allow":
+            return {
+                "backend": "iptables",
+                "semantic": "open_allow",
+                "commands": [["sh", "-c", f"iptables -C INPUT -p {pr} --dport {p} -j ACCEPT || iptables -I INPUT -p {pr} --dport {p} -j ACCEPT"]],
+                "notes": ["与现有 xray_fw_open 的 iptables 分支一致（先检查再插入）"],
+            }
+        return {
+            "backend": "iptables",
+            "semantic": "close_allow",
+            "commands": [["sh", "-c", f"iptables -D INPUT -p {pr} --dport {p} -j ACCEPT"]],
+            "notes": ["现有 xray 脚本在无 catSafety 时对 close/撤销采取保守跳过（避免误伤通用规则）；此为等价手工参考命令，不会自动执行"],
+            "manual_review_recommended": True,
+        }
+    if backend_name == "nft":
+        if op_name == "allow":
+            return {
+                "backend": "nft",
+                "semantic": "open_allow",
+                "commands": [],
+                "notes": ["检测到 nft 后端，但现有 xray 自动放行逻辑未内置 nft 分支；需人工确认表/链/规则集后再操作"],
+                "manual_review_recommended": True,
+            }
+        return {
+            "backend": "nft",
+            "semantic": "close_allow",
+            "commands": [],
+            "notes": ["检测到 nft 后端，但现有 xray 自动撤销逻辑未内置 nft 分支；需人工确认表/链/规则集后再操作"],
+            "manual_review_recommended": True,
+        }
+    return {
+        "backend": "none",
+        "semantic": "open_allow" if op_name == "allow" else "close_allow",
+        "commands": [],
+        "notes": ["未检测到可用防火墙后端；无可执行计划命令"],
+        "manual_review_recommended": True,
+    }
+
+plan_items = [plan_commands_for(backend, port, pr, op) for pr in protos]
+
+risks = []
+if backend == "none":
+    risks.append("no_backend_detected")
+if op == "deny" and reference_risk["port_referenced_in_conf"]:
+    risks.append("port_referenced_in_conf")
+if op == "deny" and backend != "catSafety":
+    risks.append("non_catsafety_deny_requires_manual_review")
+if not is_root:
+    risks.append("not_root")
+if proto == "both":
+    risks.append("both_proto_expands_to_two_operations")
+for item in already_allowed:
+    if op == "allow" and item.get("already_allowed") is True:
+        risks.append("already_allowed")
+        break
+    if op == "deny" and item.get("already_allowed") is False:
+        risks.append("already_not_allowed")
+        break
+
+plan_notes = list(notes)
+plan_notes.append("只读 plan：未执行任何命令、未修改任何防火墙规则")
+plan_notes.append("deny 语义按 xray 现有约定映射为 close/撤销放行（非插入黑名单拒绝规则）")
+plan_notes.append("apply 未实现；如需实际变更请走受控人工流程")
+
+out = {
+    "name": name,
+    "op": op,
+    "port": port,
+    "proto": proto,
+    "protos": protos,
+    "backend": backend,
+    "writable": writable,
+    "reason": reason,
+    "semantic": "open_allow" if op == "allow" else "close_allow",
+    "planned": plan_items,
+    "already_allowed": already_allowed,
+    "reference_risk": reference_risk,
+    "risks": sorted(set(risks)),
+    "notes": plan_notes,
+    "detection_order": ["catSafety", "ufw", "firewalld", "nft", "iptables"],
+    "backends": {
+        "catSafety": catsafety,
+        "ufw": ufw,
+        "firewalld": firewalld,
+        "nft": nft,
+        "iptables": iptables,
+    },
+}
+print(json.dumps(out, ensure_ascii=False))
+PY
+)" "ok"
+}
+
 cmd_service() {
   local op="${1:-status}" role unit
   role="$(detect_role)"
@@ -5156,6 +5602,8 @@ case "$CMD" in
       # 用量接入开关：enable 写片段+冷校验+重启+复查端口；disable 只删自己
       # 写的那一个文件；status 只读。回执形状见 R3 契约 §2.1。
       stats) cmd_server_stats "$@" ;;
+      # 防火墙状态（只读探测）：不写规则、不提供 plan/apply。
+      firewall) cmd_server_firewall "$@" ;;
       *) JSON=1; _json_fail UNSUPPORTED "server ${sub:-?} 未实现" "null" 3 ;;
     esac ;;
   service) cmd_service "${1:-status}" ;;
